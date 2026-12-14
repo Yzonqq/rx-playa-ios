@@ -1,0 +1,85 @@
+name: RX Playa · iOS
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios-port/**'
+      - '.github/workflows/build-ipa.yml'
+      - 'project.yml'
+      - 'Info.plist'
+      - 'Sources/**'
+      - 'Resources/**'
+      - 'Tests/**'
+      - 'scripts/**'
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      YOUTUBE_API_KEY: ${{ vars.YOUTUBE_API_KEY }}
+      SPOTIFY_CLIENT_ID: ${{ vars.SPOTIFY_CLIENT_ID }}
+      GOOGLE_IOS_CLIENT_ID: ${{ vars.GOOGLE_IOS_CLIENT_ID }}
+      VK_AUDIO_CLIENT_ID: ${{ vars.VK_AUDIO_CLIENT_ID }}
+      SOUNDCLOUD_PUBLIC_CLIENT_ID: ${{ vars.SOUNDCLOUD_PUBLIC_CLIENT_ID }}
+      YANDEX_MUSIC_CLIENT: ${{ vars.YANDEX_MUSIC_CLIENT }}
+      YANDEX_MUSIC_OAUTH_CLIENT_ID: ${{ vars.YANDEX_MUSIC_OAUTH_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate XcodeGen project
+        run: |
+          set -euo pipefail
+          if [[ -f ios-port/project.yml ]]; then cd ios-port; fi
+          test -f project.yml
+          echo "IOS_PROJECT=$PWD" >> "$GITHUB_ENV"
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+      - name: Generate project
+        run: |
+          cd "$IOS_PROJECT"
+          plutil -lint Info.plist
+          xcodegen generate --spec project.yml
+      - name: Build unsigned iPhone release
+        run: |
+          cd "$IOS_PROJECT"
+          bash scripts/build-ipa.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.IOS_PROJECT }}/build/RXPlaya-iOS.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Run XCTest on available iPhone
+        run: |
+          set -euo pipefail
+          cd "$IOS_PROJECT"
+          ID=$(xcrun simctl list devices available --json | python3 scripts/simulator.py)
+          xcodebuild test -project RXPlaya.xcodeproj -scheme RXPlaya -configuration Debug \
+            -destination "platform=iOS Simulator,id=$ID" -derivedDataPath build/Simulator \
+            -parallel-testing-enabled NO -resultBundlePath build/Tests.xcresult
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: RXPlaya-XCTest
+          path: ${{ env.IOS_PROJECT }}/build/Tests.xcresult
+          if-no-files-found: ignore
+      - name: Export iPhone screenshots for review without Xcode
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -d "${IOS_PROJECT:-}/build/Tests.xcresult" ]]; then
+            cd "$IOS_PROJECT"
+            xcrun xcresulttool export attachments --path build/Tests.xcresult --output-path build/Screens
+          fi
+      - name: Upload iPhone screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: RXPlaya-375x812
+          path: ${{ env.IOS_PROJECT }}/build/Screens
+          if-no-files-found: ignore
