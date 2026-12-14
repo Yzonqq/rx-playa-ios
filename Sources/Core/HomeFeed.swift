@@ -38,11 +38,18 @@ struct HomeFeed: Sendable {
             weight[artist, default: 0] += count + (liked.contains(song.id) ? 5 : 0) + (recent.contains(song.id) ? 2 : 0)
         }
 
-        let ranked = allowed.enumerated().map { pair -> (Int, Int, Track) in
-            let count = min(20, library.plays[pair.element.id, default: 0])
-            let score = count * 5 + (liked.contains(pair.element.id) ? 4 : 0)
+                let scoredRanked: [(Int, Int, Track)] = allowed.enumerated().map { pair -> (Int, Int, Track) in
+            let count: Int = min(20, library.plays[pair.element.id, default: 0])
+            let bonus: Int = liked.contains(pair.element.id) ? 4 : 0
+            let score: Int = count * 5 + bonus
             return (score, pair.offset, pair.element)
-        }.sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 > b.0 }.map { $0.2 }
+        }
+        let sortedRanked: [(Int, Int, Track)] = scoredRanked.sorted { a, b in
+            if a.0 == b.0 { return a.1 < b.1 }
+            return a.0 > b.0
+        }
+        let ranked: [Track] = sortedRanked.map { $0.2 }
+
 
         let songs = (allowed + chart).unique()
         let choices = songs.enumerated().compactMap { pair -> (Int, Int, Track)? in
@@ -52,7 +59,11 @@ struct HomeFeed: Sendable {
             let score = weight[track.artist.folded, default: 0]
             if score == 0 && track.source != .local { return nil }
             return (score, pair.offset, track)
-        }.sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 > b.0 }
+                }.sorted { a, b in
+            if a.0 == b.0 { return a.1 < b.1 }
+            return a.0 > b.0
+        }
+
 
         var seen = Set<String>()
         var artists = [ArtistCard]()
