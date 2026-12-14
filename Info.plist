@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>ru</string>
+    <key>CFBundleDisplayName</key><string>RX Playa</string>
+    <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>LSRequiresIPhoneOS</key><true/>
+    <key>UIApplicationSceneManifest</key>
+    <dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+    <key>UILaunchScreen</key><dict/>
+    <key>UIBackgroundModes</key><array><string>audio</string></array>
+    <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+    <key>UISupportedInterfaceOrientations</key>
+    <array><string>UIInterfaceOrientationPortrait</string></array>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>SoundCloud OAuth</string>
+        <key>CFBundleURLSchemes</key><array><string>rxmusic</string></array>
+    </dict><dict>
+        <key>CFBundleURLName</key><string>Spotify OAuth</string>
+        <key>CFBundleURLSchemes</key><array><string>rxplaya-spotify</string></array>
+    </dict><dict>
+        <key>CFBundleURLName</key><string>Google OAuth</string>
+        <key>CFBundleURLSchemes</key><array><string>$(GOOGLE_REVERSED_CLIENT_ID)</string></array>
+    </dict></array>
+    <key>YouTubeAPIKey</key><string>$(YOUTUBE_API_KEY)</string>
+    <key>SpotifyClientID</key><string>$(SPOTIFY_CLIENT_ID)</string>
+    <key>GoogleIOSClientID</key><string>$(GOOGLE_IOS_CLIENT_ID)</string>
+    <key>YandexMusicClient</key><string>$(YANDEX_MUSIC_CLIENT)</string>
+    <key>YandexMusicOAuthClientID</key><string>$(YANDEX_MUSIC_OAUTH_CLIENT_ID)</string>
+    <key>VKAudioClientID</key><string>$(VK_AUDIO_CLIENT_ID)</string>
+    <key>SoundCloudPublicClientID</key><string>$(SOUNDCLOUD_PUBLIC_CLIENT_ID)</string>
+    <key>RXMusicBackend</key><string>https://playa-listen-together.onrender.com</string>
+</dict>
+</plist>
