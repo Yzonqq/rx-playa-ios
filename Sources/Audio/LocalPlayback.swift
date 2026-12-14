@@ -101,7 +101,7 @@ final class LocalPlayback {
         generation = token
         node.stop()
         startFrame = min(file.length - 1, AVAudioFramePosition(max(0, min(seconds, duration)) * sampleRate))
-        let completion: AVAudioPlayerNodeCompletionHandler = { [weak self] _ in
+                let completion: @Sendable (AVAudioPlayerNodeCompletionCallbackType) -> Void = { [weak self] _ in
             // stop() also completes pending segments. Only the newest can advance the queue.
             Task { @MainActor in
                 guard let self, self.generation == token else { return }
@@ -111,14 +111,16 @@ final class LocalPlayback {
         var next = startFrame
         if startFrame == 0, let head {
             next = min(file.length, AVAudioFramePosition(head.frameLength))
+            let bufferHandler: (@Sendable (AVAudioPlayerNodeCompletionCallbackType) -> Void)? = (next == file.length) ? completion : nil
             node.scheduleBuffer(head, at: nil, options: [], completionCallbackType: .dataPlayedBack,
-                                completionHandler: next == file.length ? completion : nil)
+                                completionHandler: bufferHandler)
         }
         head = nil
         if next < file.length {
             node.scheduleSegment(file, startingFrame: next, frameCount: AVAudioFrameCount(file.length - next),
                                  at: nil, completionCallbackType: .dataPlayedBack, completionHandler: completion)
         }
+}
         if playing { try play() }
     }
 
