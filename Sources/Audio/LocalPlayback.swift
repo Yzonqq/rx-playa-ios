@@ -120,7 +120,6 @@ final class LocalPlayback {
             node.scheduleSegment(file, startingFrame: next, frameCount: AVAudioFrameCount(file.length - next),
                                  at: nil, completionCallbackType: .dataPlayedBack, completionHandler: completion)
         }
-}
         if playing { try play() }
     }
 
