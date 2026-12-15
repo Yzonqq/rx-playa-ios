@@ -81,9 +81,14 @@ final class YandexTests: XCTestCase {
     }
 
     func testTicketNeverForwardsOAuthAndPrefersFullRecording() async throws {
+        XCTAssertEqual(Yandex.defaultClient, "YandexMusicAndroid/24023621")
+        let configured = Bundle.main.object(forInfoDictionaryKey: "YandexMusicClient") as? String
+        let client = configured?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let expected = client.isEmpty || client.hasPrefix("$(") ? Yandex.defaultClient : client
         let api = Yandex(credential: { "fixture" }, signingKey: { nil }, transport: { request in
             if request.url?.host == "api.music.yandex.net" {
                 XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "OAuth fixture")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "X-Yandex-Music-Client"), expected)
                 XCTAssertEqual(request.url?.path, "/tracks/77/download-info")
                 let rows = """
                 {"result":[
@@ -95,15 +100,146 @@ final class YandexTests: XCTestCase {
             }
             XCTAssertEqual(request.url?.absoluteString, "https://storage.yandex.net/info")
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Yandex-Music-Client"))
+            XCTAssertFalse(request.httpShouldHandleCookies)
             let xml = "<info><host>storage.yandex.net</host><path>/file</path><ts>123</ts><s>fixture</s></info>"
             return (Data(xml.utf8), 200)
         })
         let track = Track(source: .yandex, key: "77", title: "Трек", artist: "Артист")
         let stream = try await api.stream(track, lossless: true)
         XCTAssertEqual(stream.quality, "AAC · 192 кбит/с")
-        XCTAssertEqual(stream.url.host, "storage.yandex.net")
-        XCTAssertTrue(stream.url.path.hasPrefix("/get-aac/"))
-        XCTAssertTrue(stream.url.path.hasSuffix("/123/file"))
+        XCTAssertTrue(stream.headers.isEmpty)
+        XCTAssertEqual(stream.url.absoluteString, "https://storage.yandex.net/get-aac/08874fbe509b57c5997a13779e420230/123/file")
+    }
+
+    func testXMLAndJSONProduceTheSameSignedPath() {
+        let documents = [
+            """
+            <?xml version="1.0"?>
+            <download-info>
+                <size>428</size><host id="base"> storage.yandex.net </host>
+                <path><![CDATA[/folder/track%20one.mp3]]></path>
+                <ts>1700000123</ts><s>salt</s>
+            </download-info>
+            """,
+            #"{"host":"storage.yandex.net","path":"/folder/track%20one.mp3","ts":1700000123,"s":"salt"}"#,
+            #"{"result":{"host":"storage.yandex.net","path":"/folder/track%20one.mp3","ts":"1700000123","s":"salt"}}"#
+        ]
+        for document in documents {
+            // Fixed independently calculated digest catches a capital I substituted for lowercase l.
+            let url = Yandex.audioURL(Data(document.utf8), codec: "mp3")
+            XCTAssertEqual(url?.absoluteString, "https://storage.yandex.net/get-mp3/910439ac5775da0b1c98c6d0dd97c247/1700000123/folder/track%20one.mp3")
+        }
+        let xml = "<info><host>storage.yandex.net</host><path>/audio/abc&amp;xyz</path><ts>3</ts><s>salt</s></info>"
+        let aac = Yandex.audioURL(Data(xml.utf8), codec: "he-aac-mp4")
+        XCTAssertEqual(aac?.absoluteString, "https://storage.yandex.net/get-aac/02536d74ac53523c46f16e2c437ab70e/3/audio/abc&xyz")
+    }
+
+    func testRejectsIncompleteAmbiguousAndUntrustedTickets() {
+        let documents = [
+            "<info><host>storage.yandex.net</host><path>/file</path><ts>4</ts><size>42</size></info>",
+            "<info><host>storage.yandex.net</host><path>/file</path><ts>4</ts><s>a</s><s>b</s></info>",
+            "<info><host>storage.yandex.net</host><path>/file</path><ts>4</ts><s>x</s>",
+            #"{"host":"a@storage.yandex.net","path":"/file","ts":4,"s":"salt"}"#,
+            #"{"host":"storage.yandex.net:444","path":"/file","ts":4,"s":"salt"}"#,
+            #"{"host":"storage.yandex.net","path":"/%2e%2e/file","ts":4,"s":"salt"}"#,
+            #"{"host":"storage.yandex.net","path":"/file","ts":true,"s":"salt"}"#,
+            #"{"host":"storage.yandex.net","path":"/file","ts":"4/a","s":"salt"}"#
+        ]
+        for document in documents {
+            XCTAssertNil(Yandex.audioURL(Data(document.utf8), codec: "mp3"))
+        }
+    }
+
+    func testBlankSigningKeySkipsSignedEndpointAndTriesLowerBitrate() async throws {
+        let api = Yandex(credential: { "fixture" }, signingKey: { " \n " }, transport: { request in
+            switch request.url?.path {
+            case "/tracks/77/download-info":
+                let json = """
+                {"result":[
+                    {"codec":"mp3","bitrateInKbps":320,"downloadInfoUrl":"https://storage.yandex.net/bad"},
+                    {"codec":"aac","bitrateInKbps":256,"downloadInfoUrl":"https://storage.yandex.net/ok"},
+                    {"codec":"mp3","bitrateInKbps":384,"downloadInfoUrl":"https://storage.yandex.net.example.org/leak"},
+                    {"codec":"mp3","bitrateInKbps":128,"url":"https://storage.yandex.net/128"}
+                ]}
+                """
+                return (Data(json.utf8), 200)
+            case "/bad":
+                return (Data("{}".utf8), 200)
+            case "/ok":
+                XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                let ticket = #"{"host":"storage.yandex.net","path":"/file","ts":123,"s":"fixture"}"#
+                return (Data(ticket.utf8), 200)
+            default:
+                XCTFail("Unexpected request")
+                throw URLError(.badURL)
+            }
+        })
+        let track = Track(source: .yandex, key: "77", title: "Трек", artist: "Артист")
+        let stream = try await api.stream(track, lossless: true)
+        XCTAssertEqual(stream.quality, "AAC · 256 кбит/с")
+        XCTAssertEqual(stream.url.absoluteString, "https://storage.yandex.net/get-aac/08874fbe509b57c5997a13779e420230/123/file")
+    }
+
+    func testThrottledOrCancelledTicketDoesNotStartFallback() async {
+        for status in [429, -1] {
+            let api = Yandex(credential: { "fixture" }, signingKey: { nil }, transport: { request in
+                if request.url?.path == "/tracks/77/download-info" {
+                    let json = """
+                    {"result":[
+                        {"codec":"mp3","bitrateInKbps":320,"downloadInfoUrl":"https://storage.yandex.net/ticket"},
+                        {"codec":"aac","bitrateInKbps":128,"url":"https://storage.yandex.net/128"}
+                    ]}
+                    """
+                    return (Data(json.utf8), 200)
+                }
+                XCTAssertEqual(request.url?.path, "/ticket")
+                if status < 0 { throw URLError(.cancelled) }
+                return (Data(), status)
+            })
+            let track = Track(source: .yandex, key: "77", title: "Трек", artist: "Артист")
+            do {
+                _ = try await api.stream(track, lossless: true)
+                XCTFail("A cancelled or throttled ticket must terminate stream resolution")
+            } catch {
+                XCTAssertEqual(error is CancellationError, status < 0)
+            }
+            if status == 429 {
+                do { _ = try await api.search("Трек"); XCTFail() } catch {}
+            }
+        }
+    }
+
+    func testResetInvalidatesAnInflightTicketEvenWithTheSameCredential() async {
+        let fixture = AccountResetTicket()
+        let api = Yandex(credential: { "fixture" }, signingKey: { nil }, transport: {
+            try await fixture.respond($0)
+        })
+        await fixture.bind(api)
+        let track = Track(source: .yandex, key: "77", title: "Трек", artist: "Артист")
+        do {
+            _ = try await api.stream(track, lossless: false)
+            XCTFail("An audio URL from an expired session was returned")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        let requests = await fixture.count
+        XCTAssertEqual(requests, 2)
+    }
+
+    func testDirectURLUsesOnlyTrustedAlternatives() async throws {
+        let api = Yandex(credential: { "fixture" }, signingKey: { nil }, transport: { request in
+            XCTAssertEqual(request.url?.path, "/tracks/77/download-info")
+            let json = """
+            {"result":[{"codec":"mp3","url":"https://storage.yandex.net.example.org/leak","urls":[
+                "http://storage.yandex.net/insecure","https://guest@storage.yandex.net/user",
+                "https://storage.yandex.net:444/port","https://storage.yandex.net/full"
+            ]}]}
+            """
+            return (Data(json.utf8), 200)
+        })
+        let track = Track(source: .yandex, key: "77", title: "Трек", artist: "Артист")
+        let stream = try await api.stream(track, lossless: true)
+        XCTAssertEqual(stream.url.absoluteString, "https://storage.yandex.net/full")
+        XCTAssertTrue(stream.headers.isEmpty)
     }
 
     func testOnlyRawFLACIsLabelledLossless() async throws {
@@ -163,6 +299,25 @@ private extension URLRequest {
         guard let url else { return nil }
         return URLComponents(url: url, resolvingAgainstBaseURL: false)?
             .queryItems?.first(where: { $0.name == name })?.value
+    }
+}
+
+private actor AccountResetTicket {
+    private weak var client: Yandex?
+    private(set) var count = 0
+
+    func bind(_ api: Yandex) { client = api }
+
+    func respond(_ request: URLRequest) async throws -> (Data, Int) {
+        count += 1
+        if request.url?.path == "/tracks/77/download-info" {
+            let json = #"{"result":[{"codec":"mp3","downloadInfoUrl":"https://storage.yandex.net/ticket"}]}"#
+            return (Data(json.utf8), 200)
+        }
+        XCTAssertEqual(request.url?.path, "/ticket")
+        await client?.reset()
+        let ticket = #"{"host":"storage.yandex.net","path":"/file","ts":123,"s":"fixture"}"#
+        return (Data(ticket.utf8), 200)
     }
 }
 

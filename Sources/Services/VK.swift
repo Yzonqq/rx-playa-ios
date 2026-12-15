@@ -8,6 +8,8 @@ final class SocialRedirects: NSObject, URLSessionTaskDelegate {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 35
         config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
         config.urlCache = nil
         return URLSession(configuration: config, delegate: SocialRedirects(), delegateQueue: nil)
     }()
@@ -38,6 +40,23 @@ enum SocialHTTP {
             case .invalid: return "Сервис вернул неожиданные данные."
             }
         }
+    }
+
+    /// Identify our own client consistently on the API and media requests.
+    static let userAgent: String = {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+        let safeVersion = version.filter { $0.isASCII && ($0.isNumber || $0 == ".") }
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return "RXPlaya/\(safeVersion.isEmpty ? "1.0" : safeVersion) (iPhone; iOS \(os.majorVersion).\(os.minorVersion); AVFoundation)"
+    }()
+
+    /// Signed media URLs stay byte-for-byte intact. Never pass account or
+    /// API credentials as part of a URL to AVFoundation or a redirect target.
+    static func hasCredentials(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return true }
+        let privateFields = ["access_token", "oauth_token", "refresh_token", "client_secret",
+                             "authorization", "cookie", "password"]
+        return parts.fragment != nil || (parts.queryItems ?? []).contains { privateFields.contains($0.name.lowercased()) }
     }
 
     static func config(_ key: String) -> String? {
@@ -91,7 +110,7 @@ enum SocialHTTP {
         return url
     }
 
-    static func json(_ request: URLRequest) async throws -> Any {
+    static func json(_ request: URLRequest) async throws -> sending Any {
         let (data, response) = try await SocialRedirects.session.data(for: request)
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw Failure.invalid }
@@ -121,21 +140,32 @@ actor VK {
         ])
     }
 
-    private func request(_ method: String, _ fields: [String: String] = [:]) async throws -> Any {
-        guard let token = Keychain.read("vk"), !token.isEmpty else {
-            throw Failure.message("Войдите в аккаунт ВК.")
-        }
+    static func apiRequest(_ method: String, fields: [String: String], token: String) throws -> URLRequest {
+        guard !token.isEmpty, method.range(of: #"^[a-zA-Z]+\.[a-zA-Z]+$"#, options: .regularExpression) != nil
+        else { throw Failure.invalid }
         var body = fields
         body["access_token"] = token
         body["v"] = "5.199"
         let endpoint = "https://api.vk.com/method/" + method
         var request = URLRequest(url: try SocialHTTP.makeURL(endpoint))
         request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue(SocialHTTP.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("ru-RU,ru;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         let form = try SocialHTTP.makeURL(endpoint, body)
         guard let query = URLComponents(url: form, resolvingAgainstBaseURL: false)?.percentEncodedQuery
         else { throw Failure.invalid }
         request.httpBody = Data(query.utf8)
+        return request
+    }
+
+    private func request(_ method: String, _ fields: [String: String] = [:]) async throws -> Any {
+        guard let token = Keychain.read("vk"), !token.isEmpty else {
+            throw Failure.message("Войдите в аккаунт ВК.")
+        }
+        let request = try Self.apiRequest(method, fields: fields, token: token)
         let root = try await SocialHTTP.json(request) as? Row
         if let error = root?["error"] as? Row {
             switch SocialHTTP.text(error["error_code"]) {
@@ -261,10 +291,21 @@ actor VK {
             let rows = (response as? [Row]) ?? ((response as? Row)?["items"] as? [Row])
             row = rows?.first { Self.track($0)?.key == track.key }
         }
-        guard let url = SocialHTTP.https(row?["url"], hosts: Self.hosts) else {
+        return try Self.playable(row ?? [:])
+    }
+
+    static func playable(_ row: [String: Any]) throws -> Stream {
+        guard row["is_restricted"] as? Bool != true, row["is_blocked"] as? Bool != true,
+              let url = SocialHTTP.https(row["url"], hosts: hosts),
+              !SocialHTTP.hasCredentials(url), !url.path.lowercased().contains("audio_api_unavailable"),
+              !url.path.isEmpty, url.path != "/" else {
             throw Failure.message("ВК не предоставил доступный поток для этого трека.")
         }
-        return Stream(url: url, quality: url.pathExtension == "m3u8" ? "VK · HLS" : "VK Music")
+        // AVPlayer follows the signed HLS manifest, including its own segment
+        // URLs. Rewriting the path to .mp3 would break the provider signature.
+        let hls = ["m3u", "m3u8"].contains(url.pathExtension.lowercased())
+        return Stream(url: url, quality: hls ? "VK · HLS" : "VK Music",
+                      headers: ["User-Agent": SocialHTTP.userAgent])
     }
 }
 

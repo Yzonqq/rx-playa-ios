@@ -40,7 +40,8 @@ targets:
         ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: NO
         VK_AUDIO_CLIENT_ID: ""
         SOUNDCLOUD_PUBLIC_CLIENT_ID: ""
-        YANDEX_MUSIC_CLIENT: "RXPlaya-iOS/1.0"
+        YANDEX_MUSIC_CLIENT: "YandexMusicAndroid/24023621"
+        RX_MUSIC_BACKEND: "https://playa-listen-together.onrender.com"
         YANDEX_MUSIC_OAUTH_CLIENT_ID: ""
   RXPlayaTests:
     type: bundle.unit-test

@@ -45,6 +45,22 @@ final class LyricsTests: XCTestCase {
                        [LyricLine(time: 1.234, text: "ab")])
     }
 
+    func testTrailingOffsetClampsAndOrdersAllTimestampFormats() {
+        let lyrics = """
+        [ar:Автор]
+        [01:02][00:00:25]🎶 Раз &amp; два
+        [2100,100]ритм
+        [00:01.750]пульс
+        [offset: -500]
+        """
+        XCTAssertEqual(LyricParser.parse(lyrics), [
+            LyricLine(time: 0, text: "🎶 Раз & два"),
+            LyricLine(time: 1.25, text: "пульс"),
+            LyricLine(time: 1.6, text: "ритм"),
+            LyricLine(time: 61.5, text: "🎶 Раз & два")
+        ])
+    }
+
     func testLRCLIBPicksClosestTimedVersionBeforePlainText() throws {
         let fixture = """
         [{"duration":180,"plainLyrics":"plain"},

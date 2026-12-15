@@ -6,11 +6,11 @@ struct Catalog: Sendable {
     let soundcloud = SoundCloud()
 
     func stream(for track: Track, lossless: Bool) async throws -> Stream {
-        if let file = LocalFiles.audioURL(track), FileManager.default.fileExists(atPath: file.path) {
-            return Stream(url: file, quality: file.pathExtension.uppercased())
+        var plan = await plan(for: track, lossless: lossless)
+        guard case .audio(let stream) = try await plan.next(video: false) else {
+            throw RXError.message("Запись доступна только в видеоплеере.")
         }
-        if track.source == .spotify { return try await matchedStream(track, lossless: lossless) }
-        return try await directStream(track, lossless: lossless)
+        return stream
     }
 
     func directStream(_ track: Track, lossless: Bool) async throws -> Stream {
@@ -71,7 +71,7 @@ struct Catalog: Sendable {
 
     private func videos(_ collection: LinkedCollection) async throws -> [Track] {
         let entries = try await AccountIntegration.shared.entries(.google, collection: collection)
-        return entries.map { Track(source: .youtube, key: $0.key, title: $0.title, artist: $0.subtitle, permalink: $0.link) }
+        return entries.compactMap(\.playback)
     }
 
     func download(_ track: Track, lossless: Bool, resolved: Stream? = nil) async throws -> Track {
@@ -79,7 +79,7 @@ struct Catalog: Sendable {
         if let resolved { media = resolved }
         else { media = try await stream(for: track, lossless: lossless) }
         guard media.cacheable else { throw RXError.message("Этот поток доступен только для прослушивания.") }
-        var request = URLRequest(url: media.url)
+        var request = try MediaHeaders(media.headers).request(for: media.url)
         if UserDefaults.standard.bool(forKey: "wifiDownloads") {
             request.allowsCellularAccess = false
             request.allowsExpensiveNetworkAccess = false
@@ -87,7 +87,8 @@ struct Catalog: Sendable {
         let (temp, response) = try await URLSession.shared.download(for: request)
         defer { try? FileManager.default.removeItem(at: temp) }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let type = http.mimeType, !type.contains("mpegurl"), !type.hasPrefix("text/") else {
+              let type = http.mimeType?.lowercased(), !type.contains("mpegurl"),
+              type.hasPrefix("audio/") || type == "application/octet-stream" else {
             throw RXError.message("Источник не вернул аудиофайл.")
         }
         let ext = ["audio/flac": "flac", "audio/x-flac": "flac", "audio/mpeg": "mp3",
@@ -104,7 +105,9 @@ struct Catalog: Sendable {
 
 extension Stream {
     var cacheable: Bool {
-        guard url.scheme == "https", headers.isEmpty, !preview else { return false }
+        guard SocialHTTP.safeURL(url), !preview, headers.allSatisfy({ field, value in
+            field.lowercased() == "user-agent" && value.rangeOfCharacter(from: .controlCharacters) == nil
+        }) else { return false }
         let name = url.pathExtension.lowercased()
         return !["m3u", "m3u8", "mpd"].contains(name) && !quality.uppercased().contains("HLS")
     }

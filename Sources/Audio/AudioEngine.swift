@@ -3,6 +3,29 @@ import Combine
 import Foundation
 import UIKit
 
+/// Use monotonic time and the rendered media position. A player can report
+/// readyToPlay or even .playing while no samples reach the output.
+struct PlaybackProgress {
+    private var position: Double = 0
+    private var lastAdvance: TimeInterval = 0
+    private var advanced = false
+
+    mutating func reset(position: Double, now: TimeInterval) {
+        self.position = position
+        lastAdvance = now
+        advanced = false
+    }
+
+    mutating func timedOut(position: Double?, now: TimeInterval) -> Bool {
+        if let position, position.isFinite, position > self.position + 0.001 {
+            self.position = position
+            lastAdvance = now
+            advanced = true
+        }
+        return now - lastAdvance >= (advanced ? 18 : 12)
+    }
+}
+
 /// One playback intent for UI, headphones and Control Center. A pending
 /// network load is represented by isPlaying + buffering, so Pause always wins.
 @MainActor
@@ -56,6 +79,7 @@ final class AudioEngine: ObservableObject {
     var onLike: (() -> Void)?
     var onDislike: (() -> Void)?
     var onError: ((String) -> Void)?
+    private(set) var wasPlayingBeforeFailure = false
 
     private var current: (stream: Stream, track: Track)?
     private let session = AVAudioSession.sharedInstance()
@@ -69,7 +93,11 @@ final class AudioEngine: ObservableObject {
     private var startPosition: Double = 0
     private var resumeAfterInterruption = false
     private var transitionID: UUID?
+    private var transitionLease: ResolutionLease?
     private var clock: Task<Void, Never>?
+    private var progress = PlaybackProgress()
+    private var playbackID = UUID()
+    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var sessionObservers: [NSObjectProtocol] = []
     private var playerObservers: [NSObjectProtocol] = []
     private var observations: [NSKeyValueObservation] = []
@@ -104,8 +132,11 @@ final class AudioEngine: ObservableObject {
     }
 
     private func load(_ stream: Stream, track: Track, start: Double, autoplay: Bool, alreadyStarted: Bool) {
+        transitionLease?.finish()
+        transitionLease = nil
         transitionID = nil
         releaseItem()
+        wasPlayingBeforeFailure = false
         started = alreadyStarted
         current = (stream, track)
         duration = track.duration.isFinite ? max(0, track.duration) : 0
@@ -136,7 +167,7 @@ final class AudioEngine: ObservableObject {
             transport.setTrack(track)
             if autoplay { startPlayback() }
         } catch {
-            fail(error.localizedDescription)
+            fail(error.localizedDescription, intent: autoplay)
         }
     }
 
@@ -152,12 +183,12 @@ final class AudioEngine: ObservableObject {
             if finished || (duration > 0 && elapsed >= duration) { seek(0) }
             startPlayback()
         } catch {
-            fail(error.localizedDescription)
+            fail(error.localizedDescription, intent: true)
         }
     }
 
     private func startPlayback() {
-        guard !isPlaying else { return }
+        guard !isPlaying, !failed else { return }
         startPosition = elapsed
         preloader.resumed()
         do {
@@ -170,6 +201,9 @@ final class AudioEngine: ObservableObject {
                     player.play()
                 }
                 buffering = player.timeControlStatus != .playing
+            } else {
+                fail("Не удалось открыть аудиопоток.", intent: true)
+                return
             }
             isPlaying = true
             transport.refresh()
@@ -184,22 +218,25 @@ final class AudioEngine: ObservableObject {
                     try prepareStream(current.stream)
                     startPlayback()
                 } catch {
-                    fail(error.localizedDescription)
+                    fail(error.localizedDescription, intent: true)
                 }
             } else {
-                fail(error.localizedDescription)
+                fail(error.localizedDescription, intent: true)
             }
         }
     }
 
     func pause() {
+        let token = playbackID
         resumeAfterInterruption = false
         if isPlaying { updatePosition() }
+        guard token == playbackID else { return }
         player?.pause()
         local?.pause()
         isPlaying = false
         buffering = false
         clock?.cancel()
+        clock = nil
         transport.refresh()
     }
 
@@ -210,24 +247,30 @@ final class AudioEngine: ObservableObject {
     /// Keep a short execution window for resolving the next signed URL when
     /// a track finishes while locked. Each resolve task owns its own lease.
     func beginTransition() -> () -> Void {
+        transitionLease?.finish()
         let token = UUID()
         transitionID = token
         let lease = ResolutionLease()
+        transitionLease = lease
         releaseItem()
         current = nil
         elapsed = 0
         duration = 0
         transport.clear()
-        return { [weak self] in
-            lease.finish()
+        return { [weak self, weak lease] in
+            lease?.finish()
             guard let self, self.transitionID == token else { return }
             self.transitionID = nil
+            self.transitionLease = nil
             try? self.session.setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 
     func stop() {
+        transitionLease?.finish()
+        transitionLease = nil
         transitionID = nil
+        wasPlayingBeforeFailure = false
         preloader.cancel()
         releaseItem()
         current = nil
@@ -238,7 +281,7 @@ final class AudioEngine: ObservableObject {
     }
 
     func seek(_ seconds: Double) {
-        guard current != nil, seconds.isFinite else { return }
+        guard current != nil, !failed, seconds.isFinite else { return }
         let target = max(0, duration > 0 ? min(seconds, duration) : seconds)
         if duration > 0, target >= duration, isPlaying {
             complete()
@@ -246,6 +289,7 @@ final class AudioEngine: ObservableObject {
         }
         finished = false
         startPosition = target
+        progress.reset(position: target, now: uptime)
         do {
             if let local {
                 try local.seek(target, playing: isPlaying)
@@ -262,16 +306,17 @@ final class AudioEngine: ObservableObject {
     func setLiked(_ liked: Bool) { transport.setLiked(liked) }
 
     private func releaseItem() {
+        playbackID = UUID()
         resumeAfterInterruption = false
         clock?.cancel()
+        clock = nil
+        observations.forEach { $0.invalidate() }
         observations.removeAll()
         for token in playerObservers { NotificationCenter.default.removeObserver(token) }
         playerObservers.removeAll()
         pendingSeek = nil
         buffered = []
-        player?.pause()
-        player?.currentItem?.cancelPendingSeeks()
-        player?.replaceCurrentItem(with: nil)
+        if let player { StreamPreloader.release(player) }
         player = nil
         local?.stop()
         local = nil
@@ -283,7 +328,7 @@ final class AudioEngine: ObservableObject {
     }
 
     private func rebuild() {
-        guard let current else { return }
+        guard let current, !failed else { return }
         let resume = resumeAfterInterruption
         load(current.stream, track: current.track, start: elapsed, autoplay: isPlaying, alreadyStarted: started)
         resumeAfterInterruption = resume
@@ -310,7 +355,8 @@ final class AudioEngine: ObservableObject {
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
         ) { [weak self, weak item] _ in
             Task { @MainActor in
-                guard let self, let item, self.player?.currentItem === item else { return }
+                guard let self, let item, self.player?.currentItem === item, self.isPlaying,
+                      self.pendingSeek == nil else { return }
                 self.complete()
             }
         })
@@ -331,6 +377,12 @@ final class AudioEngine: ObservableObject {
                 } else if item.status == .readyToPlay {
                     self.updateDuration(item)
                 }
+            }
+        })
+        observations.append(av.observe(\.status, options: [.initial, .new]) { [weak self, weak av] _, _ in
+            Task { @MainActor in
+                guard let self, let av, self.player === av, av.status == .failed else { return }
+                self.fail(av.error?.localizedDescription ?? "Не удалось запустить плеер.")
             }
         })
         observations.append(av.observe(\.timeControlStatus, options: [.new]) { [weak self, weak av] _, _ in
@@ -367,7 +419,10 @@ final class AudioEngine: ObservableObject {
                 }
                 self.buffering = self.isPlaying && player.timeControlStatus != .playing
                 let position = player.currentTime().seconds
-                if position.isFinite, position >= 0 { self.startPosition = position }
+                if position.isFinite, position >= 0 {
+                    self.startPosition = position
+                    self.progress.reset(position: position, now: self.uptime)
+                }
                 self.updatePosition()
                 self.transport.refresh()
             }
@@ -376,11 +431,20 @@ final class AudioEngine: ObservableObject {
 
     private func startClock() {
         clock?.cancel()
+        let token = playbackID
+        progress.reset(position: elapsed, now: uptime)
         clock = Task { [weak self] in
             while !Task.isCancelled, self?.isPlaying == true {
                 let interval = self?.started == true ? 200 : 40
                 do { try await Task.sleep(for: .milliseconds(interval)) } catch { return }
-                self?.updatePosition()
+                guard let self, self.isPlaying, self.playbackID == token, !Task.isCancelled else { return }
+                self.updatePosition()
+                guard self.isPlaying, self.playbackID == token, !Task.isCancelled else { return }
+                let position = self.pendingSeek == nil ? self.elapsed : nil
+                if self.progress.timedOut(position: position, now: self.uptime) {
+                    self.fail(self.started ? "Аудиопоток перестал отвечать." : "Истекло время запуска аудиопотока.")
+                    return
+                }
             }
         }
     }
@@ -424,18 +488,24 @@ final class AudioEngine: ObservableObject {
 
     private func complete() {
         guard !finished, !failed else { return }
+        let token = playbackID
         finished = true
         pause()
+        guard token == playbackID else { return }
         if duration > 0 { elapsed = duration }
         transport.refresh()
         onEnded?()
     }
 
-    private func fail(_ message: String) {
-        guard !failed else { return }
+    private func fail(_ message: String, intent: Bool? = nil) {
+        guard !failed, !finished else { return }
+        wasPlayingBeforeFailure = intent ?? isPlaying
+        // Release the active item before notifying Player. An onError
+        // handler may synchronously load the next source for this recording.
+        // Preserve the last position, playback intent and unrelated buffers.
+        releaseItem()
         failed = true
-        preloader.cancel()
-        pause()
+        transport.refresh()
         onError?(message)
     }
 
@@ -504,5 +574,11 @@ private final class ResolutionLease {
         guard identifier != .invalid else { return }
         UIApplication.shared.endBackgroundTask(identifier)
         identifier = .invalid
+    }
+
+    deinit {
+        let pending = identifier
+        guard pending != .invalid else { return }
+        Task { @MainActor in UIApplication.shared.endBackgroundTask(pending) }
     }
 }

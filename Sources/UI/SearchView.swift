@@ -410,7 +410,7 @@ struct SearchView: View {
         VStack(alignment: .leading, spacing: 0) {
             TrackRow(track: track) {
                 remember(query)
-                player.startWave(track)
+                player.play([track])
             }
             if track.source.referenceOnly, let url = track.permalink {
                 Link(destination: url) {

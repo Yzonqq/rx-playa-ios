@@ -33,31 +33,28 @@ extension Catalog {
             if Keychain.read("soundcloud") != nil {
                 librarySeeds += (try? await soundcloud.stationSeeds()) ?? []
             }
-            if hasSoundCloud && AccountIntegration.profile(.spotify) != nil {
+            if AccountIntegration.profile(.spotify) != nil {
                 librarySeeds += (try? await AccountIntegration.shared.spotifySeeds()) ?? []
             }
         }
         let example = seed ?? (pool + librarySeeds).first { $0.source != .local }
         var remote = [Track]()
         if let example, example.source != .local {
-            let sound = hasSoundCloud
             let spotify = AccountIntegration.profile(.spotify) != nil
             remote = await withTaskGroup(of: (Int, [Track]).self) { tasks in
-                if sound {
-                    tasks.addTask {
-                        if example.source == .soundcloud,
-                           let related = try? await soundcloud.related(example), !related.isEmpty {
-                            return (0, related)
-                        }
-                        let songs = (try? await soundcloud.search(example.artist + " " + example.title)) ?? []
-                        if let match = RecordingMatch.ranked(example, among: songs).first,
-                           let related = try? await soundcloud.related(match), !related.isEmpty {
-                            return (0, related + songs)
-                        }
-                        return (0, songs)
+                tasks.addTask {
+                    if example.source == .soundcloud,
+                       let related = try? await soundcloud.related(example), !related.isEmpty {
+                        return (0, related)
                     }
+                    let songs = (try? await soundcloud.search(example.artist + " " + example.title)) ?? []
+                    if let match = RecordingMatch.ranked(example, among: songs).first,
+                       let related = try? await soundcloud.related(match), !related.isEmpty {
+                        return (0, related + songs)
+                    }
+                    return (0, songs)
                 }
-                if spotify && (sound || useYandex) {
+                if spotify {
                     tasks.addTask { (1, await relatedSpotify(example)) }
                 }
                 if example.source == .vk && Keychain.read("vk") != nil {

@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ ! -d RXPlaya.xcodeproj ]]; then xcodegen generate --spec project.yml; fi
+xcodebuild -version
+command -v xcodegen >/dev/null || brew install xcodegen
+plutil -lint Info.plist
+xcodegen generate --spec project.yml
+test -f RXPlaya.xcodeproj/xcshareddata/xcschemes/RXPlaya.xcscheme
+python3 scripts/check-project.py
 mkdir -p build
 work=$(mktemp -d "$PWD/build/ipa.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -12,6 +17,11 @@ if [[ -n "${GOOGLE_IOS_CLIENT_ID:-}" ]]; then
     exit 1
   }
   google_scheme="com.googleusercontent.apps.${GOOGLE_IOS_CLIENT_ID%.apps.googleusercontent.com}"
+fi
+backend="${RX_MUSIC_BACKEND:-https://playa-listen-together.onrender.com}"
+if [[ -n "$backend" && "$backend" != https://* ]]; then
+  echo 'RX_MUSIC_BACKEND must be empty or HTTPS' >&2
+  exit 1
 fi
 xcodebuild build -project RXPlaya.xcodeproj -scheme RXPlaya -configuration Release \
   -destination 'generic/platform=iOS' -sdk iphoneos -derivedDataPath "$PWD/build/Device" \
@@ -24,11 +34,13 @@ xcodebuild build -project RXPlaya.xcodeproj -scheme RXPlaya -configuration Relea
   "VK_AUDIO_CLIENT_ID=${VK_AUDIO_CLIENT_ID:-}" \
   "SOUNDCLOUD_PUBLIC_CLIENT_ID=${SOUNDCLOUD_PUBLIC_CLIENT_ID:-}" \
   "YANDEX_MUSIC_OAUTH_CLIENT_ID=${YANDEX_MUSIC_OAUTH_CLIENT_ID:-}" \
-  "YANDEX_MUSIC_CLIENT=${YANDEX_MUSIC_CLIENT:-RXPlaya-iOS/1.0}"
+  "RX_MUSIC_BACKEND=$backend" \
+  "YANDEX_MUSIC_CLIENT=${YANDEX_MUSIC_CLIENT:-YandexMusicAndroid/24023621}"
 app="$PWD/build/Device/Build/Products/Release-iphoneos/RXPlaya.app"
 test -x "$app/RXPlaya"
 xcrun lipo "$app/RXPlaya" -verify_arch arm64
 plutil -lint "$app/Info.plist"
+python3 scripts/check-project.py "$app" "$PWD/build/Device"
 mkdir "$work/Payload"
 ditto "$app" "$work/Payload/RXPlaya.app"
 (cd "$work" && /usr/bin/zip -qry RXPlaya-iOS.ipa Payload)

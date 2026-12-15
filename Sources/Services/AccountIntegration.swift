@@ -101,6 +101,7 @@ struct LinkedEntry: Identifiable, Sendable {
     let title: String
     let subtitle: String
     let link: URL
+    var playback: Track? = nil
     var id: String { key }
 }
 
@@ -169,7 +170,7 @@ actor AccountIntegration {
         }
     }
 
-    private static func read(_ url: URL, access: String) async throws -> Row {
+    private static func read(_ url: URL, access: String) async throws -> sending Row {
         var request = URLRequest(url: url)
         request.setValue("Bearer " + access, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -341,9 +342,16 @@ actor AccountIntegration {
                   parts.scheme == "https", parts.host == "api.spotify.com", parts.path == url.path {
             next = parts.queryItems?.first(where: { $0.name == "offset" })?.value
         }
-        let values = items.compactMap { $0 as? Row }.compactMap {
-            Self.parseEntry($0, service: service, collection: collection)
+        var values = items.compactMap { $0 as? Row }.compactMap { raw -> LinkedEntry? in
+            guard var entry = Self.parseEntry(raw, service: service, collection: collection) else { return nil }
+            if service == .spotify && collection != .playlists { entry.playback = Self.spotifyTrack(raw) }
+            return entry
         }
+        if service == .google && collection != .playlists {
+            let videoRows = try await videoTracks(values)
+            for (index, track) in videoRows.enumerated() { values[index].playback = track }
+        }
+        try Task.checkCancellation()
         return LinkedPage(items: values, next: next)
     }
 }
@@ -441,6 +449,7 @@ extension AccountIntegration {
     }
 
     func spotifySearch(_ query: String, kind: SearchCategory, offset: Int) async throws -> SearchBatch {
+        guard (0...990).contains(offset) else { return SearchBatch() }
         let type = kind.rawValue
         let url = try SocialHTTP.makeURL("https://api.spotify.com/v1/search", [
             "q": query, "type": type, "offset": String(offset), "limit": "10"
@@ -449,7 +458,7 @@ extension AccountIntegration {
         guard let page = result[type + "s"] as? Row,
               let values = page["items"] as? [Any] else { throw SocialHTTP.Failure.invalid }
         let rows = values.compactMap { $0 as? Row }
-        let next = try Self.spotifyOffset(page, url: url, previous: offset)
+        let next = try Self.spotifyOffset(page, url: url, previous: offset).flatMap { (Int($0) ?? 1000) <= 990 ? $0 : nil }
         if kind == .track { return SearchBatch(items: rows.compactMap(Self.spotifyTrack), next: next) }
         let entities = rows.compactMap { row -> SearchEntity? in
             guard let entry = Self.parseEntry(row, service: .spotify, collection: .likes),
@@ -463,7 +472,13 @@ extension AccountIntegration {
 
     private func youtube(_ resource: String, _ fields: [String: String]) async throws -> Row {
         let url = try SocialHTTP.makeURL("https://www.googleapis.com/youtube/v3/" + resource, fields)
-        if Self.stored(.google) != nil { return try await get(url, service: .google) }
+        if Self.stored(.google) != nil {
+            do { return try await get(url, service: .google) }
+            catch {
+                try Task.checkCancellation()
+                guard SocialHTTP.config("YouTubeAPIKey") != nil else { throw error }
+            }
+        }
         guard let key = SocialHTTP.config("YouTubeAPIKey") else {
             throw RXError.message("Войдите через Google для поиска видео.")
         }
@@ -472,6 +487,40 @@ extension AccountIntegration {
         request.setValue(Bundle.main.bundleIdentifier, forHTTPHeaderField: "X-Ios-Bundle-Identifier")
         guard let response = try await SocialHTTP.json(request) as? Row else { throw SocialHTTP.Failure.invalid }
         return response
+    }
+
+    // Playlist items have no duration, so enrich them before storing the
+    // tracks. Missing details must not prevent a visible video from opening.
+    func videoTracks(_ entries: [LinkedEntry]) async throws -> [Track] {
+        let session = generations[.google]
+        var lengths = [String: Double]()
+        for start in stride(from: 0, to: entries.count, by: 50) {
+            try Task.checkCancellation()
+            guard generations[.google] == session else { throw CancellationError() }
+            let ids = entries[start..<min(start + 50, entries.count)].map(\.key)
+            do {
+                let batch = try await CatalogDeadline.run(5) { try await self.durations(for: ids) }
+                lengths.merge(batch) { first, _ in first }
+            } catch { try Task.checkCancellation(); break }
+        }
+        try Task.checkCancellation()
+        guard generations[.google] == session else { throw CancellationError() }
+        return entries.map {
+            Track(source: .youtube, key: $0.key, title: $0.title, artist: $0.subtitle,
+                  duration: lengths[$0.key] ?? 0, permalink: $0.link)
+        }
+    }
+
+    private func durations(for ids: [String]) async throws -> [String: Double] {
+        guard !ids.isEmpty else { return [:] }
+        let detail = try await youtube("videos", ["part": "contentDetails", "id": ids.joined(separator: ",")])
+        var result = [String: Double]()
+        for item in detail["items"] as? [Row] ?? [] {
+            guard let id = SocialHTTP.text(item["id"]), let content = item["contentDetails"] as? Row,
+                  let duration = SocialHTTP.text(content["duration"]) else { continue }
+            result[id] = Self.videoSeconds(duration)
+        }
+        return result
     }
 
     static func videoSeconds(_ raw: String) -> Double {
@@ -526,22 +575,33 @@ extension AccountIntegration {
     }
 
     func youtubeSearch(_ query: String, cursor: String?) async throws -> SearchBatch {
+        if Self.stored(.google) != nil || SocialHTTP.config("YouTubeAPIKey") != nil {
+            do {
+                let batch = try await CatalogDeadline.run(4) {
+                    try await self.youtubeDataSearch(query, cursor: cursor)
+                }
+                if cursor != nil || batch.items.contains(where: { $0.duration > 0 }) { return batch }
+                // Preserve clickable videos even when the duration request failed.
+                let extra = try? await PublicCatalog.youtube(query)
+                try Task.checkCancellation()
+                if let extra, !extra.items.isEmpty { return extra }
+                return batch
+            } catch {
+                try Task.checkCancellation()
+                if cursor != nil { throw error }
+            }
+        }
+        return try await PublicCatalog.youtube(query)
+    }
+
+    private func youtubeDataSearch(_ query: String, cursor: String?) async throws -> SearchBatch {
         var fields = ["q": query, "type": "video", "videoCategoryId": "10", "videoEmbeddable": "true", "part": "snippet", "maxResults": "50"]
         fields["pageToken"] = cursor
         let response = try await youtube("search", fields)
         guard let rows = response["items"] as? [Row] else { throw SocialHTTP.Failure.invalid }
         let ids = rows.compactMap { ($0["id"] as? Row)?["videoId"] as? String }
-        var durations = [String: Double]()
-        if !ids.isEmpty {
-            try Task.checkCancellation()
-            let detail = try? await youtube("videos", ["part": "contentDetails", "id": ids.joined(separator: ",")])
-            try Task.checkCancellation()
-            for item in detail?["items"] as? [Row] ?? [] {
-                guard let id = SocialHTTP.text(item["id"]), let content = item["contentDetails"] as? Row,
-                      let duration = SocialHTTP.text(content["duration"]) else { continue }
-                durations[id] = Self.videoSeconds(duration)
-            }
-        }
+        let durations = (try? await durations(for: ids)) ?? [:]
+        try Task.checkCancellation()
         let tracks = rows.compactMap { row -> Track? in
             let key = (row["id"] as? Row)?["videoId"] as? String ?? ""
             return Self.youtubeTrack(row, seconds: durations[key] ?? 0)

@@ -420,6 +420,22 @@ enum LyricParser {
         pattern: #"<(?:R|\d{1,3}:\d{2}(?:[.:]\d{1,3})?)>|\(\d{1,8},\d{1,8}(?:,\d{1,8})?\)"#
     )
 
+    private static func component(_ index: Int, of match: NSTextCheckingResult, in line: NSString) -> String {
+        let part = match.range(at: index)
+        guard part.location != NSNotFound else { return "" }
+        return line.substring(with: part)
+    }
+
+    private static func timestamp(_ match: NSTextCheckingResult, in line: NSString) -> Double {
+        if let milliseconds = Double(component(4, of: match, in: line)) {
+            return milliseconds / 1_000
+        }
+        let minutes = Double(component(1, of: match, in: line)) ?? 0
+        let seconds = Double(component(2, of: match, in: line)) ?? 0
+        let fraction = Double("0." + component(3, of: match, in: line)) ?? 0
+        return minutes * 60 + seconds + fraction
+    }
+
     static func parse(_ raw: String) -> [LyricLine] {
         var text = raw.trimmed
         if text.contains("&lt;tt") { text = entities(text) }
@@ -455,28 +471,31 @@ enum LyricParser {
                 }
                 continue
             }
-            let body = (line as NSString).substring(from: NSMaxRange(last.range))
-            let clean = replaceWordTime.stringByReplacingMatches(in: body, range: NSRange(body.startIndex..., in: body),
-                                                               withTemplate: "").trimmed
+            let source = line as NSString
+            let body = source.substring(from: NSMaxRange(last.range))
+            let bodyRange = NSRange(body.startIndex..., in: body)
+            let clean = replaceWordTime.stringByReplacingMatches(in: body, range: bodyRange, withTemplate: "").trimmed
             guard !clean.isEmpty else { continue }
+            let words = entities(clean)
             for match in stamps {
-                func field(_ group: Int) -> String {
-                    let part = match.range(at: group)
-                    return part.location == NSNotFound ? "" : (line as NSString).substring(with: part)
-                }
-                let seconds: Double
-                if let ms = Double(field(4)) { seconds = ms / 1_000 }
-                else {
-                    let minutes = Double(field(1)) ?? 0
-                    let fraction = Double("0." + field(3)) ?? 0
-                    seconds = minutes * 60 + (Double(field(2)) ?? 0) + fraction
-                }
-                synced.append(LyricLine(time: seconds, text: entities(clean)))
+                if Task.isCancelled { return [] }
+                let seconds = timestamp(match, in: source)
+                synced.append(LyricLine(time: seconds, text: words))
             }
         }
         guard !synced.isEmpty else { return plain }
-        let adjusted = synced.map { LyricLine(time: max(0, ($0.time ?? 0) + offset), text: $0.text) }
-        return adjusted.sorted { ($0.time ?? 0) < ($1.time ?? 0) }
+        // An offset may be the last tag in the document. Apply it in place
+        // once all rows have been read, before ordering clipped timestamps.
+        if offset != 0 {
+            for index in synced.indices {
+                if Task.isCancelled { return [] }
+                let row = synced[index]
+                let shifted = max(0, (row.time ?? 0) + offset)
+                synced[index] = LyricLine(time: shifted, text: row.text)
+            }
+        }
+        synced.sort { ($0.time ?? 0) < ($1.time ?? 0) }
+        return synced
     }
 }
 

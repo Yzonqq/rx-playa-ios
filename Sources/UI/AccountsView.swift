@@ -241,7 +241,7 @@ struct SourceView: View {
                 TextField("SoundCloud Public Client ID", text: $scID)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
             }
-            Text("Для входа нужен настроенный сервер RX Playa. Публичный импорт без аккаунта требует идентификатора клиента SoundCloud.")
+            Text("Публичный поиск и воспроизведение работают без сервера RX Playa. Идентификатор подбирается автоматически. Сервер нужен для входа в аккаунт.")
         case .local, .spotify, .youtube: EmptyView()
         }
     }
@@ -508,7 +508,7 @@ private struct LinkedLibraryView: View {
 
     var body: some View {
         List {
-            if service == .spotify && collection != .playlists {
+            if collection != .playlists {
                 Section {
                     if transfer != nil {
                         HStack {
@@ -518,7 +518,7 @@ private struct LinkedLibraryView: View {
                             Button("Отменить") { transfer?.cancel() }
                         }
                     } else if !saved {
-                        Button(action: saveSpotify) {
+                        Button(action: saveCollection) {
                             Label(collection == .likes ? "Добавить в любимое" : "Импортировать плейлист",
                                   systemImage: "square.and.arrow.down")
                         }
@@ -540,6 +540,8 @@ private struct LinkedLibraryView: View {
                             LinkedLibraryView(service: service, collection: .playlist(entry.key),
                                               title: entry.title, openURL: entry.link)
                         } label: { row(entry) }
+                    } else if let track = entry.playback {
+                        TrackRow(track: track) { player.play([track]) }
                     } else {
                         Link(destination: entry.link) {
                             HStack {
@@ -556,7 +558,9 @@ private struct LinkedLibraryView: View {
                     Text(service.libraryName).textCase(nil)
                 }
             } footer: {
-                Text("Воспроизведение открывается в \(service.libraryName).")
+                if collection != .playlists {
+                    Text("Нажмите на трек для запуска в RX Playa. Исходная ссылка есть в меню трека.")
+                }
             }
             if loading { HStack { Spacer(); ProgressView(); Spacer() } }
             else if !message.isEmpty {
@@ -582,13 +586,20 @@ private struct LinkedLibraryView: View {
         }
     }
 
-    @MainActor private func saveSpotify() {
+    @MainActor private func saveCollection() {
         guard transfer == nil, !saved else { return }
         transferMessage = ""
         transfer = Task {
             defer { transfer = nil }
             do {
-                let items = try await AccountIntegration.shared.spotifyTracks(collection)
+                let items: [Track]
+                if service == .spotify {
+                    items = try await AccountIntegration.shared.spotifyTracks(collection)
+                } else {
+                    let entries = try await AccountIntegration.shared.entries(.google, collection: collection)
+                    items = entries.compactMap(\.playback)
+                }
+                guard !items.isEmpty else { throw RXError.message("В списке нет доступных записей.") }
                 try Task.checkCancellation()
                 if collection == .likes {
                     player.library.addLikes(items)

@@ -37,7 +37,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .stats: ("chart.bar", "Популярные треки из истории", "replay статистика прослушиваний")
         case .icons: ("app.dashed", "Современные, Стекло, Неон и Легаси", "иконка icon logo логотип значки приложения neon legacy glass pixel samsung")
         case .lyrics: ("text.quote", "Источники, перевод и отображение", "лирика lyrics язык строки слова lrclib")
-        case .equalizer: ("slider.horizontal.3", "Пресеты и настройка десяти полос", "eq бас частоты усиление эквалайзер звук")
+        case .equalizer: ("slider.horizontal.3", "Пресеты и настройка семи полос", "eq бас частоты усиление эквалайзер звук")
         case .wave: ("waveform", "Память, очередь и исключения", "радио повторы дизлайки волна заблокированные")
         case .sleep: ("moon", "Остановить музыку через заданное время", "минуты конец трека выключить")
         case .files: ("folder", "Управление сохранённой музыкой", "файлы удалить копию офлайн загрузки")

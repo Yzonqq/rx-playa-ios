@@ -15,6 +15,8 @@
     <key>UIApplicationSceneManifest</key>
     <dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
     <key>UILaunchScreen</key><dict/>
+    <key>NSAppTransportSecurity</key>
+    <dict><key>NSAllowsArbitraryLoads</key><false/></dict>
     <key>UIBackgroundModes</key><array><string>audio</string></array>
     <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
     <key>UISupportedInterfaceOrientations</key>
@@ -37,6 +39,6 @@
     <key>YandexMusicOAuthClientID</key><string>$(YANDEX_MUSIC_OAUTH_CLIENT_ID)</string>
     <key>VKAudioClientID</key><string>$(VK_AUDIO_CLIENT_ID)</string>
     <key>SoundCloudPublicClientID</key><string>$(SOUNDCLOUD_PUBLIC_CLIENT_ID)</string>
-    <key>RXMusicBackend</key><string>https://playa-listen-together.onrender.com</string>
+    <key>RXMusicBackend</key><string>$(RX_MUSIC_BACKEND)</string>
 </dict>
 </plist>

@@ -4,6 +4,7 @@ import Foundation
 /// a short excerpt, a cover by a different artist, or a different mix.
 enum RecordingMatch {
     struct Identity {
+        let query: String
         let title: String
         let artist: String
         let credit: String
@@ -18,7 +19,10 @@ enum RecordingMatch {
                     if let split = name.range(of: separator) {
                         let artistPart = String(name[..<split.lowerBound]).trimmed
                         let songPart = String(name[split.upperBound...]).trimmed
-                        if !artistPart.isEmpty && !songPart.isEmpty {
+                        let suffix = songPart.folded
+                        let version = ["remix", "live", "remaster", "instrumental", "acoustic", "edit", "version", "mix"]
+                            .contains { suffix.hasSuffix($0) || suffix.hasPrefix($0) }
+                        if !artistPart.isEmpty && !songPart.isEmpty && !version {
                             by = artistPart
                             name = songPart
                         }
@@ -34,6 +38,7 @@ enum RecordingMatch {
                                                    with: "", options: .regularExpression)
             let song = name.replacingOccurrences(of: #"(?i)\s*[\[(](?:feat\.?|ft\.?|featuring)\s+[^)\]]+[\])]"#,
                                                   with: "", options: .regularExpression)
+            query = main.trimmed + " " + song.trimmed
             title = song.folded
             artist = main.folded
             credit = clean.folded

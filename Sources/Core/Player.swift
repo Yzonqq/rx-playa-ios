@@ -15,6 +15,9 @@ final class Player: ObservableObject {
     private var saveEnabled = true
     private var queueBackup: [Track]?
     private var resolveTask: Task<Void, Never>?
+    private var playbackPlan: PlaybackPlan?
+    private var recordedStart = false
+    private(set) var requestID = UUID()
     private var refillTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
     private var lyricTask: Task<Void, Never>?
@@ -116,8 +119,9 @@ final class Player: ObservableObject {
         audio.onLike = { [weak self] in if let t = self?.current { self?.toggleLike(t) } }
         audio.onDislike = { [weak self] in if let t = self?.current { self?.dislike(t) } }
         audio.onError = { [weak self] reason in
-            self?.streamingQuality = ""
-            self?.handleFailure(reason)
+            guard let self, self.activeStream != nil, let item = self.current else { return }
+            self.resolve(item, start: self.audio.elapsed, autoplay: self.audio.wasPlayingBeforeFailure,
+                         previous: self.playbackPlan, failure: reason)
         }
     }
 
@@ -166,49 +170,87 @@ final class Player: ObservableObject {
     func jump(_ position: Int, start: Double = 0, autoplay: Bool = true) {
         guard queue.indices.contains(position) else { return }
         finishPlaying(.skipped)
+        index = position
+        waitingForNext = false
+        recordedStart = false
+        resolve(queue[position], start: start, autoplay: autoplay)
+        refreshLyrics()
+        snapshot()
+        refillIfNeeded()
+    }
+
+    private func resolve(_ item: Track, start: Double, autoplay: Bool,
+                         previous: PlaybackPlan? = nil, failure: String? = nil) {
+        resolveTask?.cancel()
+        let ticket = UUID()
+        requestID = ticket
         videoItem = nil
         resolvedTrack = nil
         activeStream = nil
-        index = position
-        waitingForNext = false
-        resolveTask?.cancel()
-        let finishTransition = audio.beginTransition()
+        playbackPlan = nil
         streamingQuality = ""
         loading = true
-        let item = queue[position]
-        refreshLyrics()
-        snapshot()
+        let finishTransition = audio.beginTransition()
+        let preferred = library.files.first { $0.id == item.id } ?? item
+        let quality = lossless
         resolveTask = Task {
-            defer { finishTransition() }
-            defer { if !Task.isCancelled { loading = false } }
+            defer {
+                finishTransition()
+                if ticket == requestID { loading = false; resolveTask = nil }
+            }
             do {
-                let preferred = library.files.first { $0.id == item.id } ?? item
-                let stream = try await audio.preloader.stream(for: preferred, lossless: lossless, catalog: catalog)
-                try Task.checkCancellation()
-                resolvedTrack = stream.matched
-                streamingQuality = stream.quality
-                activeStream = stream
-                audio.load(stream, track: item, start: start, autoplay: autoplay)
-                guard !Task.isCancelled, !streamingQuality.isEmpty else { return }
-                audio.setLiked(liked(item))
-                prepareUpcoming(force: true)
-            } catch {
-                guard !Task.isCancelled else { return }
-                if autoplay, item.source.referenceOnly,
-                   UIApplication.shared.applicationState == .active,
-                   let video = await catalog.videoAlternative(item) {
-                    guard !Task.isCancelled, current?.id == item.id else { return }
-                    if UIApplication.shared.applicationState == .active {
-                        videoItem = video
-                        resolvedTrack = video
-                        return
+                var plan: PlaybackPlan
+                var cached: PlaybackRoute?
+                if let previous {
+                    plan = previous
+                } else {
+                    plan = await catalog.plan(for: preferred, lossless: quality)
+                    if let stream = try await audio.preloader.cachedStream(for: preferred, lossless: quality) {
+                        cached = plan.usePrepared(stream, video: autoplay && UIApplication.shared.applicationState == .active)
                     }
                 }
-                guard !Task.isCancelled else { return }
-                handleFailure(error.localizedDescription)
+                try Task.checkCancellation()
+                var route: PlaybackRoute
+                if let cached { route = cached }
+                else { route = try await plan.next(video: autoplay && UIApplication.shared.applicationState == .active) }
+                if case .video = route, UIApplication.shared.applicationState != .active {
+                    route = try await plan.next(video: false)
+                }
+                try Task.checkCancellation()
+                guard ticket == requestID, current?.id == item.id else { return }
+                playbackPlan = plan
+                switch route {
+                case .video(let video):
+                    resolvedTrack = video
+                    videoItem = video
+                    prepareUpcoming(force: true)
+                case .audio(let stream):
+                    resolvedTrack = stream.matched
+                    streamingQuality = stream.quality
+                    activeStream = stream
+                    audio.load(stream, track: item, start: start, autoplay: autoplay)
+                    guard ticket == requestID else { return }
+                    audio.setLiked(liked(item))
+                    prepareUpcoming(force: true)
+                }
+            } catch {
+                guard !Task.isCancelled, ticket == requestID, current?.id == item.id else { return }
+                handleFailure([failure, error.localizedDescription].compactMap { $0 }.joined(separator: " "))
             }
         }
-        refillIfNeeded()
+    }
+
+    func videoEvent(_ event: VideoEvent, id: String, request: UUID) {
+        guard request == requestID, videoItem?.id == id, let item = current else { return }
+        switch event {
+        case .playing: didStart()
+        case .ended:
+            videoItem = nil
+            next(ended: true)
+        case .failed:
+            guard let plan = playbackPlan else { return }
+            resolve(item, start: 0, autoplay: true, previous: plan, failure: "YouTube не запустил запись.")
+        }
     }
 
     private var activeStream: Stream?
@@ -226,7 +268,8 @@ final class Player: ObservableObject {
     }
 
     private func didStart() {
-        guard let item = current else { return }
+        guard let item = current, !recordedStart else { return }
+        recordedStart = true
         unavailable.removeAll()
         if wave && !startingWave {
             playingInWave = item
@@ -377,14 +420,12 @@ final class Player: ObservableObject {
     }
 
     private func playable(_ tracks: [Track]) -> [Track] {
-        let soundCloud = accounts[.soundcloud] != nil || SocialHTTP.config("SoundCloudPublicClientID") != nil
-        let spotify = accounts[.yandex] != nil || soundCloud
         let saved = Dictionary(library.files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return tracks.compactMap { track in
             guard !unavailable.contains(track.id) else { return nil }
             if let local = saved[track.id] { return local }
-            if accounts[track.source] != nil || (track.source == .soundcloud && soundCloud) ||
-                (track.source == .spotify && spotify && track.duration > 0) { return track }
+            if accounts[track.source] != nil || track.source == .soundcloud ||
+                (track.source == .spotify && track.duration > 0) { return track }
             return nil
         }
     }

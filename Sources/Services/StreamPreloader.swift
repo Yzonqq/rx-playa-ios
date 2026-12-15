@@ -21,16 +21,46 @@ final class StreamPreloader {
 
     @MainActor
     private final class Slot {
-        var task: Task<Stream, Error>?
+        var task: Task<Void, Never>?
         var eviction: Task<Void, Never>?
         var status: NSKeyValueObservation?
         var itemStatus: NSKeyValueObservation?
         var prepared: Prepared?
         var expires = Date.distantFuture
+        private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+        var inUse: Bool { !waiters.isEmpty }
 
         deinit {
             task?.cancel()
             eviction?.cancel()
+            for waiter in waiters.values { waiter.resume() }
+        }
+
+        /// A foreground skip detaches just its own waiter. A different caller
+        /// may still need the same pending queue entry. Never block playback
+        /// on an uncooperative provider or a slow cloud-file read.
+        func wait(upTo timeout: Duration) async throws {
+            guard task != nil else { return }
+            let id = UUID()
+            let timer = Task { [weak self] in
+                do { try await Task.sleep(for: timeout) } catch { return }
+                self?.waiters.removeValue(forKey: id)?.resume()
+            }
+            defer { timer.cancel() }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+                    if Task.isCancelled || self.task == nil { waiter.resume() }
+                    else { self.waiters[id] = waiter }
+                }
+            } onCancel: { [weak self] in
+                Task { @MainActor in self?.waiters.removeValue(forKey: id)?.resume() }
+            }
+            try Task.checkCancellation()
+        }
+
+        func resolved() {
+            task = nil
+            while let (_, waiter) = waiters.popFirst() { waiter.resume() }
         }
 
         var usable: Bool {
@@ -43,6 +73,8 @@ final class StreamPreloader {
         }
 
         func install(_ stream: Stream, local: PrimedAudio?, expires: Date) throws {
+            eviction?.cancel()
+            eviction = nil
             self.expires = expires
             if let local {
                 prepared = Prepared(stream: stream, player: nil, local: local)
@@ -82,21 +114,20 @@ final class StreamPreloader {
         }
 
         func detach() -> Prepared? {
+            status?.invalidate()
+            itemStatus?.invalidate()
             status = nil
             itemStatus = nil
             eviction?.cancel()
             eviction = nil
             task?.cancel()
-            task = nil
+            resolved()
             defer { prepared = nil }
             return prepared
         }
 
         func discard() {
-            if let player = detach()?.player {
-                player.cancelPendingPrerolls()
-                player.replaceCurrentItem(with: nil)
-            }
+            if let player = detach()?.player { StreamPreloader.release(player) }
         }
     }
 
@@ -106,22 +137,39 @@ final class StreamPreloader {
     private var slots: [Key: Slot] = [:]
     private var refreshed: Key?
 
-    init(resolve: Resolver? = nil) { customResolver = resolve }
+    private let waitLimit: Duration
+
+    init(waitLimit: Duration = .milliseconds(2_500), resolve: Resolver? = nil) {
+        self.waitLimit = waitLimit
+        customResolver = resolve
+    }
+
+    static func release(_ player: AVPlayer) {
+        player.pause()
+        player.cancelPendingPrerolls()
+        let item = player.currentItem
+        item?.cancelPendingSeeks()
+        (item as? ReferencedAudioItem)?.cancelRangeLoads()
+        item?.asset.cancelLoading()
+        player.replaceCurrentItem(with: nil)
+    }
 
     static func makePlayer(for stream: Stream) throws -> AVPlayer {
         guard stream.url.isFileURL || stream.url.scheme?.lowercased() == "https" else {
             throw URLError(.unsupportedURL)
         }
-        var options: [String: Any] = [:]
-        for (field, value) in stream.headers {
-            // Service credentials must never be copied to media hosts.
-            guard field.lowercased() == "user-agent",
-                  value.rangeOfCharacter(from: .newlines) == nil else {
-                throw URLError(.userAuthenticationRequired)
-            }
-            options[AVURLAssetHTTPUserAgentKey] = value
+        let headers = try MediaHeaders(stream.headers)
+        if !stream.url.isFileURL { _ = try headers.request(for: stream.url) }
+        let item: AVPlayerItem
+        if headers.referer != nil {
+            // HLS segment requests must stay with AVFoundation. Our HLS
+            // providers use signed URLs or User-Agent, never a Referer.
+            guard !stream.url.isFileURL, !["m3u", "m3u8"].contains(stream.url.pathExtension.lowercased()),
+                  !stream.quality.uppercased().contains("HLS") else { throw URLError(.unsupportedURL) }
+            item = try ReferencedAudioItem(url: stream.url, headers: headers)
+        } else {
+            item = AVPlayerItem(asset: AVURLAsset(url: stream.url, options: headers.assetOptions))
         }
-        let item = AVPlayerItem(asset: AVURLAsset(url: stream.url, options: options))
         item.preferredPeakBitRate = 0 // Follow the best available HLS rendition.
         return AVPlayer(playerItem: item)
     }
@@ -160,7 +208,7 @@ final class StreamPreloader {
         let resolve = provider(catalog)
         resolver = resolve
         for key in keys {
-            if let slot = slots[key], slot.task != nil, slot.prepared == nil || slot.usable { continue }
+            if let slot = slots[key], slot.task != nil || slot.usable { continue }
             prepare(key, resolve: resolve)
         }
     }
@@ -169,57 +217,65 @@ final class StreamPreloader {
         slots[key]?.discard()
         let slot = Slot()
         slots[key] = slot
+        slot.eviction = Task { [weak slot] in
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            if slot?.task != nil { slot?.discard() }
+        }
         slot.task = Task(priority: .utility) { [weak slot] in
             do {
                 try Task.checkCancellation()
+                let issued = Date()
                 let stream = try await resolve(key.track, key.lossless)
                 try Task.checkCancellation()
-                let expiry = Self.deadline(for: stream.url, issued: Date())
+                let expiry = Self.deadline(for: stream.url, issued: issued)
                 guard expiry > Date() else { throw URLError(.resourceUnavailable) }
                 var head: PrimedAudio?
                 if stream.url.isFileURL { head = try? await PrimedAudio.read(stream.url) }
                 try Task.checkCancellation()
                 guard let slot else { throw CancellationError() }
                 try slot.install(stream, local: head, expires: expiry)
-                return stream
+                slot.resolved()
             } catch {
                 slot?.discard()
-                throw error
             }
         }
     }
 
-    /// Renew the next ticket near a natural boundary, without continuously
-    /// fetching signed URLs throughout long tracks or while playback is paused.
     func resumed() { refreshed = nil }
 
+    /// Renew the next ticket near a natural boundary, without continuously
+    /// fetching signed URLs throughout long tracks or while playback is paused.
     func approachingEnd(in seconds: Double) {
         if seconds > 15 { refreshed = nil; return }
         guard seconds > 0, let key = order.first, refreshed != key,
               let slot = slots[key], let resolver, slot.prepared?.stream.url.isFileURL != true else { return }
-        guard slot.task == nil || (slot.prepared != nil &&
-            (!slot.usable || slot.expires.timeIntervalSinceNow < seconds + 2)) else { return }
+        guard slot.task == nil, !slot.usable || slot.expires.timeIntervalSinceNow < seconds + 2 else { return }
         refreshed = key
         prepare(key, resolve: resolver)
     }
 
-    func stream(for track: Track, lossless: Bool, catalog: Catalog) async throws -> Stream {
+    func cachedStream(for track: Track, lossless: Bool) async throws -> Stream? {
         try Task.checkCancellation()
         let key = Key(track: track, lossless: lossless)
-        if let slot = slots[key], let task = slot.task {
-            let stream = try? await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: { task.cancel() }
-            try Task.checkCancellation()
-            if slots[key] === slot {
-                if let stream, slot.usable { return stream }
-                slots.removeValue(forKey: key)?.discard()
-            }
+        guard let slot = slots[key] else { return nil }
+        try await slot.wait(upTo: waitLimit)
+        try Task.checkCancellation()
+        guard slots[key] === slot else { return nil }
+        guard slot.usable else {
+            if !slot.inUse { slots.removeValue(forKey: key)?.discard() }
+            return nil
         }
+        return slot.prepared?.stream
+    }
+
+    func stream(for track: Track, lossless: Bool, catalog: Catalog) async throws -> Stream {
+        if let cached = try await cachedStream(for: track, lossless: lossless) { return cached }
         // A failed speculative request must not poison manual playback.
+        try Task.checkCancellation()
+        let issued = Date()
         let result = try await provider(catalog)(track, lossless)
         try Task.checkCancellation()
-        guard Self.deadline(for: result.url, issued: Date()) > Date() else {
+        guard Self.deadline(for: result.url, issued: issued) > Date() else {
             throw URLError(.resourceUnavailable)
         }
         return result
@@ -232,11 +288,13 @@ final class StreamPreloader {
         order.removeAll { $0 == key }
         refreshed = nil
         guard slot.usable, let prepared = slot.prepared, prepared.stream.url == stream.url,
-              prepared.stream.headers == stream.headers, prepared.stream.quality == stream.quality else {
+              prepared.stream.headers == stream.headers, prepared.stream.quality == stream.quality,
+              prepared.stream.matched?.id == stream.matched?.id else {
             slot.discard()
             return nil
         }
         let result = slot.detach()
+        result?.player?.cancelPendingPrerolls()
         result?.player?.currentItem?.preferredForwardBufferDuration = 0
         result?.player?.isMuted = false
         return result

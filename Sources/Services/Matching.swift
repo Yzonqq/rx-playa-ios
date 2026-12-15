@@ -1,74 +1,189 @@
 import Foundation
 
-extension Catalog {
-    var hasSoundCloud: Bool {
-        Keychain.read("soundcloud") != nil || SocialHTTP.config("SoundCloudPublicClientID") != nil
-    }
-    var hasYouTube: Bool {
-        AccountIntegration.profile(.google) != nil || SocialHTTP.config("YouTubeAPIKey") != nil
-    }
-
-    private func match(_ original: Track, provider: Source, lossless: Bool) async -> Stream? {
-        guard !Task.isCancelled else { return nil }
-        let query = original.artist + " " + original.title
-        do {
-            let hits: [Track]
-            switch provider {
-            case .yandex: hits = try await yandex.search(query)
-            case .soundcloud: hits = try await soundcloud.search(query)
-            default: return nil
-            }
-            for item in RecordingMatch.ranked(original, among: hits) where item.source == provider {
-                try Task.checkCancellation()
-                do {
-                    let stream = try await directStream(item, lossless: lossless)
-                    guard !stream.preview else { continue }
-                    return Stream(url: stream.url, quality: provider.name + " · " + stream.quality,
-                                  headers: stream.headers, matched: item)
-                } catch { try Task.checkCancellation() }
-            }
-        } catch { return nil }
-        return nil
-    }
-
-    /// Keep the Spotify entry in playlists, history and Now Playing. Authentication
-    /// and signed stream URLs always belong to the independently selected provider.
-    func matchedStream(_ original: Track, lossless: Bool) async throws -> Stream {
-        guard original.source == .spotify, original.duration > 0 else {
-            throw RXError.message("Для точного совпадения нужны исполнитель, название и длительность записи.")
-        }
-        let providers: [Source] = (Keychain.read("yandex") == nil ? [] : [.yandex])
-            + (hasSoundCloud ? [.soundcloud] : [])
-        let audio = await withTaskGroup(of: Stream?.self, returning: Stream?.self) { tasks in
-            for source in providers {
-                tasks.addTask { await match(original, provider: source, lossless: lossless) }
-            }
-            var choice: Stream?
-            for await candidate in tasks {
-                guard let candidate else { continue }
-                if candidate.quality.uppercased().contains("FLAC") || candidate.quality.contains("320") {
-                    tasks.cancelAll()
-                    return candidate
-                }
-                if choice == nil || Self.bitrate(candidate) > Self.bitrate(choice) { choice = candidate }
-            }
-            return choice
-        }
+/// A timeout cancels the underlying URLSession work. Parent cancellation never
+/// becomes a provider failure or starts another search.
+enum CatalogDeadline {
+    static func run<T: Sendable>(_ seconds: Double,
+                                 _ work: @escaping @Sendable () async throws -> T) async throws -> T {
         try Task.checkCancellation()
-        guard let audio else { throw RXError.message("Не найдена полная версия с совпадающими названием, исполнителем и длительностью ±3 с. Проверьте подключённые сервисы.") }
-        return audio
+        // A shared token/ID refresh can outlive one caller. Waiting for all
+        // children of a throwing task group would also wait for that refresh.
+        let (events, continuation) = AsyncStream<Result<T, Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let task = Task {
+            do {
+                try Task.checkCancellation()
+                let result = try await work()
+                continuation.yield(.success(result))
+            } catch { continuation.yield(.failure(error)) }
+        }
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            continuation.yield(.failure(URLError(.timedOut)))
+        }
+        defer {
+            task.cancel()
+            deadline.cancel()
+            continuation.finish()
+        }
+        var iterator = events.makeAsyncIterator()
+        guard let response = await iterator.next() else { throw CancellationError() }
+        try Task.checkCancellation()
+        return try response.get()
+    }
+}
+
+enum PlaybackRoute: Sendable {
+    case audio(Stream)
+    case video(Track)
+}
+
+/// A value owned by a single play request. Save the remaining route BEFORE
+/// calling AVPlayer, which may report an error synchronously or much later.
+struct PlaybackPlan: Sendable {
+    typealias Search = @Sendable (Source, String) async throws -> [Track]
+    typealias Resolve = @Sendable (Track, Bool) async throws -> Stream
+
+    private let original: Track
+    private let lossless: Bool
+    private let search: Search
+    private let resolve: Resolve
+    private var sources: [Source]
+    private var candidates: [Track] = []
+    private var retryCompressed: Track?
+    private var preparedVK: Stream?
+    private var local: Stream?
+    private var failure: String?
+    private var used = Set<String>()
+
+    init(_ item: Track, lossless: Bool, available: Set<Source>, local: Stream? = nil,
+         search: @escaping Search, resolve: @escaping Resolve) {
+        self.original = item
+        self.lossless = lossless
+        self.local = local
+        self.search = search
+        self.resolve = resolve
+        // Honor an explicit selection. Spotify has metadata only. Never send
+        // names from personal files to remote catalogues.
+        var order = [Source]()
+        if item.source != .local {
+            if item.source != .spotify { order.append(item.source) }
+            if item.duration > 0 && !item.artist.trimmed.isEmpty && !item.title.trimmed.isEmpty {
+                order += [Source.yandex, .soundcloud, .youtube, .vk].filter {
+                    $0 != item.source && available.contains($0)
+                }
+            }
+        }
+        sources = order
     }
 
-    private static func bitrate(_ stream: Stream?) -> Int {
-        guard let quality = stream?.quality else { return 0 }
-        return quality.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }.max() ?? 0
+    /// The preloader prepares audio only. If VK was the last resort, give a
+    /// foreground YouTube match its proper place before consuming that ticket.
+    mutating func usePrepared(_ stream: Stream, video: Bool) -> PlaybackRoute? {
+        local = nil
+        if stream.url.isFileURL { return .audio(stream) }
+        let track = stream.matched ?? original
+        if let position = sources.firstIndex(of: track.source) {
+            let videoFirst = video && sources.prefix(position).contains(.youtube)
+            sources.removeFirst(position + 1)
+            if videoFirst && track.source == .vk {
+                sources.insert(.youtube, at: 0)
+                preparedVK = stream
+                return nil
+            }
+        }
+        used.insert(track.id)
+        rememberLossless(stream, item: track)
+        return .audio(stream)
     }
 
-    /// Called only by the foreground player, never by audio prefetch or downloads.
-    func videoAlternative(_ item: Track) async -> Track? {
-        if item.source == .youtube { return item }
-        guard item.source == .spotify, item.duration > 0, hasYouTube else { return nil }
-        let rows = await search(item.artist + " " + item.title, source: .youtube, local: []).items
-        return RecordingMatch.ranked(item, among: rows).first { $0.source == .youtube }
+    private mutating func rememberLossless(_ stream: Stream, item: Track) {
+        if item.source == .yandex && stream.quality.uppercased().contains("FLAC") {
+            retryCompressed = item
+        }
+    }
+
+    mutating func next(video: Bool) async throws -> PlaybackRoute {
+        try Task.checkCancellation()
+        if let stream = local {
+            local = nil
+            return .audio(stream)
+        }
+        let lookup = search
+        let fetch = resolve
+        let query = RecordingMatch.Identity(original).query
+        while true {
+            try Task.checkCancellation()
+            if candidates.isEmpty && retryCompressed == nil {
+                guard !sources.isEmpty else { break }
+                let provider = sources.removeFirst()
+                if provider == .youtube && !video { continue }
+                if provider == original.source {
+                    candidates = [original]
+                } else {
+                    do {
+                        let hits = try await CatalogDeadline.run(6) { try await lookup(provider, query) }
+                        let ranked = RecordingMatch.ranked(original, among: hits.filter { $0.source == provider })
+                        candidates = Array(ranked.prefix(provider == .youtube ? 1 : 2))
+                    } catch { try Task.checkCancellation() }
+                }
+                continue
+            }
+            let compressed = retryCompressed != nil
+            let item = retryCompressed ?? candidates.removeFirst()
+            retryCompressed = nil
+            if !compressed && !used.insert(item.id).inserted { continue }
+            if item.source == .youtube {
+                if video, item.key.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil {
+                    return .video(item)
+                }
+                continue
+            }
+            let hiFi = lossless && !compressed
+            do {
+                let stream = try await CatalogDeadline.run(8) { try await fetch(item, hiFi) }
+                guard !stream.preview, SocialHTTP.safeURL(stream.url) else { continue }
+                rememberLossless(stream, item: item)
+                if item.id == original.id { return .audio(stream) }
+                return .audio(Stream(url: stream.url, quality: item.source.name + " · " + stream.quality,
+                                     headers: stream.headers, matched: item))
+            } catch {
+                try Task.checkCancellation()
+                if item.id == original.id { failure = error.localizedDescription }
+            }
+        }
+        if let stream = preparedVK {
+            preparedVK = nil
+            return .audio(stream)
+        }
+        if original.source == .local {
+            throw RXError.message("Файл недоступен. Добавьте его заново из «Файлов».")
+        }
+        let message = original.duration > 0
+            ? "Нет доступной полной записи с тем же исполнителем, названием и длительностью ±3 с."
+            : "Для подбора другой записи нужна длительность трека."
+        throw RXError.message([failure, message].compactMap { $0 }.joined(separator: " "))
+    }
+}
+
+extension Catalog {
+    func plan(for item: Track, lossless: Bool) async -> PlaybackPlan {
+        var file: Stream?
+        if let url = LocalFiles.audioURL(item), FileManager.default.fileExists(atPath: url.path) {
+            file = Stream(url: url, quality: url.pathExtension.uppercased())
+        }
+        var available: Set<Source> = [.soundcloud, .youtube]
+        if Keychain.read("yandex") != nil { available.insert(.yandex) }
+        if Keychain.read("vk") != nil { available.insert(.vk) }
+        return PlaybackPlan(item, lossless: lossless, available: available, local: file) { source, query in
+            switch source {
+            case .yandex: return try await yandex.search(query)
+            case .soundcloud: return try await soundcloud.search(query)
+            case .vk: return try await vk.search(query)
+            case .youtube: return try await AccountIntegration.shared.youtubeSearch(query, cursor: nil).items
+            case .local, .spotify: return []
+            }
+        } resolve: { track, quality in
+            try await directStream(track, lossless: quality)
+        }
     }
 }

@@ -40,6 +40,7 @@ final class LocalPlayback {
     private var head: AVAudioPCMBuffer?
     private var startFrame: AVAudioFramePosition = 0
     private var generation = UUID()
+    private var playing = false
     private var configurationObserver: NSObjectProtocol?
     var onEnded: (() -> Void)?
     var onConfigurationChange: (() -> Void)?
@@ -75,7 +76,8 @@ final class LocalPlayback {
             forName: .AVAudioEngineConfigurationChange, object: graph, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.graph.isRunning else { return }
+                guard let self, self.playing, !self.graph.isRunning else { return }
+                self.generation = UUID()
                 self.onConfigurationChange?()
             }
         }
@@ -101,10 +103,10 @@ final class LocalPlayback {
         generation = token
         node.stop()
         startFrame = min(file.length - 1, AVAudioFramePosition(max(0, min(seconds, duration)) * sampleRate))
-                let completion: @Sendable (AVAudioPlayerNodeCompletionCallbackType) -> Void = { [weak self] _ in
+        let completion: @Sendable (AVAudioPlayerNodeCompletionCallbackType) -> Void = { [weak self] _ in
             // stop() also completes pending segments. Only the newest can advance the queue.
             Task { @MainActor in
-                guard let self, self.generation == token else { return }
+                guard let self, self.generation == token, self.playing, self.graph.isRunning else { return }
                 self.onEnded?()
             }
         }
@@ -125,16 +127,21 @@ final class LocalPlayback {
 
     func play() throws {
         if !graph.isRunning { try graph.start() }
+        playing = true
         node.play()
     }
 
     func pause() {
+        playing = false
         node.pause()
         graph.pause()
     }
 
     func stop() {
         generation = UUID()
+        playing = false
+        onEnded = nil
+        onConfigurationChange = nil
         node.stop()
         graph.stop()
     }

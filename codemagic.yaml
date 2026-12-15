@@ -1,36 +1,23 @@
 workflows:
   ios-unsigned-ipa:
-    name: Build RX Playa iOS IPA
-    max_build_duration: 45
+    name: RX Playa · iPhone IPA + XCTest
+    max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
       xcode: latest
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
     scripts:
-      - name: Install XcodeGen and generate project
+      - name: Generate project, compile Release and verify unsigned IPA
         script: |
-          brew install xcodegen
-          xcodegen generate
-      - name: Build unsigned iOS app
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          bash scripts/build-ipa.sh
+      - name: Run iOS tests
         script: |
-          PROJ=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
-          SCHEME=$(xcodebuild -list -project "$PROJ" | awk '/Schemes:/{flag=1; next} flag && NF {print $1; exit}')
-          echo "Project: $PROJ | Scheme: $SCHEME"
-          xcodebuild \
-            -project "$PROJ" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            clean build
-      - name: Package IPA
-        script: |
-          mkdir -p build/ipa/Payload
-          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
-          cp -R "$APP_PATH" build/ipa/Payload/
-          cd build/ipa
-          zip -r ../../RXPlaya-iOS.ipa Payload
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          bash scripts/test-ios.sh
     artifacts:
-      - RXPlaya-iOS.ipa
+      - build/RXPlaya-iOS.ipa
+      - build/Tests.xcresult

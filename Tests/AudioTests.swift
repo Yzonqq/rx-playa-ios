@@ -98,6 +98,156 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(StreamPreloader.deadline(for: URL(fileURLWithPath: "/song.wav"), issued: issued), .distantFuture)
     }
 
+    func testOnlyValidatedHTTPMetadataReachesMediaRequests() throws {
+        let cdn = try XCTUnwrap(URL(string: "https://cdn.example.invalid/audio.mp3?sig=123"))
+        let origin = "https://service.example.invalid/"
+        let headers = try MediaHeaders(["USER-AGENT": "RXPlaya/1.0", "rEfErEr": origin])
+        let request = try headers.request(for: cdn)
+        XCTAssertEqual(headers.assetOptions[AVURLAssetHTTPUserAgentKey] as? String, "RXPlaya/1.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "RXPlaya/1.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Referer"), origin)
+        XCTAssertFalse(request.httpShouldHandleCookies)
+        let moved = try XCTUnwrap(headers.redirected(from: cdn, to: cdn.deletingLastPathComponent(), range: "bytes=4-9"))
+        XCTAssertEqual(moved.value(forHTTPHeaderField: "Range"), "bytes=4-9")
+        XCTAssertEqual(moved.value(forHTTPHeaderField: "Referer"), origin)
+        for unsafe in ["https://other.invalid/a", "http://cdn.example.invalid", "https://cdn.example.invalid:999/"] {
+            let url = try XCTUnwrap(URL(string: unsafe))
+            XCTAssertNil(headers.redirected(from: cdn, to: url, range: nil))
+        }
+        for fields in [
+            ["User-Agent": "A\r\nCookie: bad"], ["User-Agent": "A", "USER-AGENT": "B"],
+            ["Authorization": "secret"], ["Cookie": "secret"], ["Range": "bytes=1-"],
+            ["Referer": "http://example.invalid/"], ["Referer": origin + "?token=secret"],
+            ["Referer": origin + "#token=secret"], ["Referer": "https://user:pass@example.invalid/"]
+        ] {
+            XCTAssertThrowsError(try MediaHeaders(fields))
+        }
+    }
+
+    func testMediaSeeksValidateReturnedOffsetsAndFullLength() throws {
+        let url = try XCTUnwrap(URL(string: "https://cdn.example.invalid/a"))
+        let range = try MediaRange(offset: 10, current: 13, length: 10, toEnd: false)
+        XCTAssertEqual(range.header, "bytes=13-19")
+        XCTAssertEqual(try MediaRange(offset: 42, current: 0, length: 0, toEnd: true).header, "bytes=42-")
+        XCTAssertThrowsError(try MediaRange(offset: .max, current: 0, length: 1, toEnd: false))
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                                                     headerFields: ["Content-Range": "bytes 13-19/120"]))
+        XCTAssertEqual(try range.contentLength(response), 120)
+        for invalid in ["bytes 0-19/120", "bytes 13-120/120", "bytes 13-19/*", "bytes 13-10/120"] {
+            let bad = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                                                   headerFields: ["Content-Range": invalid]))
+            XCTAssertThrowsError(try range.contentLength(bad))
+        }
+        let full = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                                 headerFields: ["Content-Length": "120"]))
+        XCTAssertThrowsError(try range.contentLength(full))
+    }
+
+    func testProgressTimeoutCoversMissingFirstSampleStallsAndSeeks() {
+        var monitor = PlaybackProgress()
+        monitor.reset(position: 0, now: 5)
+        XCTAssertFalse(monitor.timedOut(position: .nan, now: 16))
+        XCTAssertTrue(monitor.timedOut(position: 0, now: 17))
+        monitor.reset(position: 0, now: 20)
+        XCTAssertFalse(monitor.timedOut(position: 1, now: 21))
+        XCTAssertFalse(monitor.timedOut(position: 1, now: 38))
+        XCTAssertTrue(monitor.timedOut(position: 1, now: 39))
+        monitor.reset(position: 100, now: 40)
+        XCTAssertFalse(monitor.timedOut(position: nil, now: 51))
+        XCTAssertTrue(monitor.timedOut(position: nil, now: 52))
+        monitor.reset(position: 3, now: 500)
+        XCTAssertFalse(monitor.timedOut(position: 4, now: 501))
+    }
+
+    @MainActor
+    func testSynchronousFailureRetainsPositionAndIntentForFallback() throws {
+        let engine = AudioEngine()
+        defer { engine.stop() }
+        let bad = try XCTUnwrap(URL(string: "http://audio.example.invalid/unsupported"))
+        let song = Track(source: .local, key: "missing", title: "", artist: "", duration: 90)
+        var failures = 0
+        engine.onError = { _ in failures += 1 }
+        engine.load(Stream(url: bad), track: song, start: 17, autoplay: true)
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(engine.elapsed, 17)
+        XCTAssertTrue(engine.wasPlayingBeforeFailure)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertFalse(engine.buffering)
+        engine.load(Stream(url: bad), track: song, start: 8, autoplay: false)
+        XCTAssertEqual(failures, 2)
+        XCTAssertEqual(engine.elapsed, 8)
+        XCTAssertFalse(engine.wasPlayingBeforeFailure)
+    }
+
+    @MainActor
+    func testTimedOutSlotDoesNotBlockFallbackOrAcceptLateResult() async throws {
+        let song = Track(source: .local, key: "slow", title: "", artist: "")
+        let url = try Self.temporaryWave()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let gate = DelayedStream()
+        let preloader = StreamPreloader(waitLimit: .milliseconds(50)) { _, _ in
+            await gate.wait()
+            return Stream(url: url)
+        }
+        // Make a regression fail quickly even if the bounded wait disappears.
+        let rescue = Task {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            await gate.release()
+        }
+        defer { rescue.cancel() }
+        preloader.schedule([song], lossless: true, catalog: Catalog())
+        let result = try await preloader.cachedStream(for: song, lossless: true)
+        await gate.release()
+        XCTAssertNil(result)
+        await Task.yield()
+        XCTAssertNil(preloader.take(Stream(url: url), track: song))
+    }
+
+    @MainActor
+    func testCancelOneWaiterDoesNotPoisonAnotherRequestForTheSameTrack() async throws {
+        let song = Track(source: .local, key: "shared", title: "", artist: "")
+        let url = try Self.temporaryWave()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let gate = DelayedStream()
+        let preloader = StreamPreloader { _, _ in
+            await gate.wait()
+            try Task.checkCancellation()
+            return Stream(url: url)
+        }
+        defer { preloader.cancel() }
+        preloader.schedule([song], lossless: true, catalog: Catalog())
+        let old = Task { try await preloader.cachedStream(for: song, lossless: true) }
+        let current = Task { try await preloader.cachedStream(for: song, lossless: true) }
+        await Task.yield()
+        old.cancel()
+        await gate.release()
+        do {
+            _ = try await old.value
+            XCTFail("Отменённое переключение не должно получить поток.")
+        } catch is CancellationError {}
+        let result = try await current.value
+        XCTAssertEqual(result?.url, url)
+    }
+
+    @MainActor
+    func testPreloaderReleasesPendingOperationsWhenOwnerDisappears() async {
+        let song = Track(source: .local, key: "release", title: "", artist: "")
+        let started = expectation(description: "Started")
+        let cancelled = expectation(description: "Cancelled")
+        var preloader: StreamPreloader? = StreamPreloader { _, _ in
+            started.fulfill()
+            do { try await Task.sleep(for: .seconds(60)) }
+            catch { cancelled.fulfill(); throw error }
+            throw URLError(.timedOut)
+        }
+        weak var owner = preloader
+        preloader?.schedule([song], lossless: true, catalog: Catalog())
+        await fulfillment(of: [started], timeout: 3)
+        preloader = nil
+        XCTAssertNil(owner)
+        await fulfillment(of: [cancelled], timeout: 3)
+    }
+
     @MainActor
     func testMediaPlayerDoesNotForwardCredentialsOrAutoplay() throws {
         let http = try XCTUnwrap(URL(string: "http://audio.example.invalid/test"))
@@ -236,5 +386,22 @@ private actor ResolutionLog {
     private(set) var calls: [String] = []
     func record(_ key: String, lossless: Bool) {
         calls.append(key + (lossless ? "-lossless" : "-standard"))
+    }
+}
+
+/// Intentionally does not cooperate with cancellation. Tests control when a
+/// late provider response arrives and ensure it cannot replace a newer item.
+private actor DelayedStream {
+    private var released = false
+    private var pending: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        if !released { await withCheckedContinuation { pending = $0 } }
+    }
+
+    func release() {
+        released = true
+        pending?.resume()
+        pending = nil
     }
 }

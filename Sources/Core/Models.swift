@@ -122,6 +122,10 @@ extension Array where Element == Track {
     }
 }
 
+enum VideoEvent: String, Sendable {
+    case playing, ended, failed
+}
+
 enum RXError: Error, LocalizedError {
     case message(String)
     var errorDescription: String? {

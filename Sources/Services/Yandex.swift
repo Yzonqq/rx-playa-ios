@@ -1,9 +1,13 @@
 import CryptoKit
 import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
 
 /// A single session owns the revision of the liked library and a rotor cursor.
 /// Short-lived audio URLs are resolved only when the player opens a track.
 actor Yandex {
+    static let defaultClient = "YandexMusicAndroid/24023621"
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, Int)
     private let send: Transport
     private let credential: @Sendable () -> String?
@@ -30,12 +34,14 @@ actor Yandex {
         self.credential = credential
         self.signingKey = signingKey
         self.preferences = preferences
-        self.client = Self.setting("YandexMusicClient") ?? "YandexMusicAndroid/24023621"
+        self.client = Self.setting("YandexMusicClient") ?? Self.defaultClient
         if let transport {
             self.send = transport
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
+            config.httpCookieStorage = nil
+            config.urlCredentialStorage = nil
             config.urlCache = nil
             config.timeoutIntervalForRequest = 15
             config.timeoutIntervalForResource = 35
@@ -78,7 +84,7 @@ actor Yandex {
         let raw = Bundle.main.object(forInfoDictionaryKey: name) as? String
         guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !value.isEmpty, !value.hasPrefix("$("),
-              value.rangeOfCharacter(from: .newlines) == nil else { return nil }
+              value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
         return value
     }
 
@@ -101,7 +107,7 @@ actor Yandex {
 
     private var token: String? {
         guard let value = credential()?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty, value.rangeOfCharacter(from: .newlines) == nil else { return nil }
+              !value.isEmpty, value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
         return value
     }
 
@@ -569,9 +575,13 @@ actor Yandex {
     func stream(_ track: Track, lossless: Bool) async throws -> Stream {
         guard track.source == .yandex else { throw YandexError.invalidAddress }
         let auth = try signedIn()
-        if lossless, let key = signingKey(), !key.isEmpty {
+        let epoch = generation
+        if lossless, let key = signingKey()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             do {
-                if let flac = try await rawFLAC(track.key, auth: auth, key: key) { return flac }
+                if let flac = try await rawFLAC(track.key, auth: auth, key: key) {
+                    try checkSession(epoch, auth: auth)
+                    return flac
+                }
             } catch YandexError.signIn {
                 throw YandexError.signIn
             } catch YandexError.status(429) {
@@ -579,35 +589,41 @@ actor Yandex {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                try Task.checkCancellation()
+                try checkSession(epoch, auth: auth)
                 // If this account or recording has no raw FLAC, try the other tiers.
             }
         }
+        try checkSession(epoch, auth: auth)
         let result = try await api(["tracks", track.key, "download-info"], auth: auth)
         guard let rows = result.array else { throw YandexError.invalidResponse }
         let options = rows.compactMap(Rendition.init).sorted { lhs, rhs in
             if lhs.preview != rhs.preview { return !lhs.preview }
-            if lossless, lhs.flac != rhs.flac { return lhs.flac }
             return lhs.kbps > rhs.kbps
         }
         for item in options {
-            try Task.checkCancellation()
+            try checkSession(epoch, auth: auth)
             var url = item.direct
             if url == nil, let infoURL = item.info {
                 var request = URLRequest(url: infoURL)
                 request.timeoutInterval = 10
+                request.httpShouldHandleCookies = false
                 // The storage host receives the signed ticket, never the OAuth header.
                 do {
-                    let (data, status) = try await send(request)
+                    let (data, status) = try await perform(request, auth: auth)
                     if status == 200 { url = Self.audioURL(data, codec: item.codec) }
+                } catch YandexError.status(429) {
+                    throw YandexError.status(429)
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
-                    try Task.checkCancellation()
+                    // This ticket failed. A lower bitrate of the same recording may still work.
+                    continue
                 }
             }
-            try Task.checkCancellation()
-            guard token == auth else { throw CancellationError() }
+            try checkSession(epoch, auth: auth)
             if let url { return Stream(url: url, quality: item.label) }
         }
+        try checkSession(epoch, auth: auth)
         throw YandexError.noAudio
     }
 
@@ -617,23 +633,29 @@ actor Yandex {
         let preview: Bool
         let info: URL?
         let direct: URL?
-        var flac: Bool { codec.hasPrefix("flac") }
         var label: String {
-            let format = flac ? "FLAC" : codec.uppercased()
-            let rate = kbps > 0 && !flac ? " · \(kbps) кбит/с" : ""
-            return format + rate + (preview ? " · Фрагмент" : "")
+            let rate = kbps > 0 ? " · \(kbps) кбит/с" : ""
+            return codec.uppercased() + rate + (preview ? " · Фрагмент" : "")
         }
 
         init?(_ json: YandexJSON) {
-            guard let codec = json["codec"].string?.lowercased(),
-                  ["aac", "he-aac", "mp3", "flac"].contains(where: { codec.hasPrefix($0) }),
+            guard let codec = json["codec"].string?.lowercased(), Self.route(codec) != nil,
                   json["key"].string == nil, json["transport"].string?.lowercased() != "encraw" else { return nil }
             self.codec = codec
             kbps = json["bitrateInKbps", "bitrate_in_kbps", "bitrate"].string.flatMap(Int.init) ?? 0
             preview = json["preview"].flag
             info = json["downloadInfoUrl", "download_info_url"].string.flatMap(YandexCDN.url)
-            direct = json["url", "directLink"].string.flatMap(YandexCDN.url)
+            let links = [json["url"], json["directLink", "direct_link"]] + (json["urls"].array ?? [])
+            direct = links.lazy.compactMap { $0.string.flatMap(YandexCDN.url) }.first
             guard info != nil || direct != nil else { return nil }
+        }
+
+        static func route(_ codec: String) -> String? {
+            switch codec.lowercased() {
+            case "mp3": "get-mp3"
+            case "aac", "he-aac", "aac-mp4", "he-aac-mp4": "get-aac"
+            default: nil
+            }
         }
     }
 
@@ -652,44 +674,65 @@ actor Yandex {
         ])
         let info = result["downloadInfo", "download_info"]
         guard info["transport"].string == "raw", info["key"].string == nil, !info["preview"].flag,
-              info["codec"].string?.lowercased().hasPrefix("flac") == true else { return nil }
+              let format = info["codec"].string?.lowercased(), ["flac", "flac-mp4"].contains(format) else { return nil }
         let addresses = [info["url"]] + (info["urls"].array ?? [])
         guard let url = addresses.compactMap({ $0.string.flatMap(YandexCDN.url) }).first else { return nil }
         return Stream(url: url, quality: "FLAC")
     }
 
     /// The download-info ticket is short lived. Its checksum is part of the CDN path.
-        static func audioURL(_ data: Data, codec: String) -> URL? {
-        guard data.count < 64 * 1024, let text = String(data: data, encoding: .utf8) else { return nil }
-        func field(_ name: String) -> String? {
-            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let val = json[name] as? String, !val.isEmpty {
-                return val
-            }
-            guard let startTag = text.range(of: "<\(name)"),
-                  let gt = text[startTag.upperBound...].range(of: ">"),
-                  let end = text.range(of: "</\(name)>", range: gt.upperBound..<text.endIndex) else { return nil }
-            let value = text[gt.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-            return value.isEmpty ? nil : value
-        }
-        guard let host = field("host"), let path = field("path"), path.hasPrefix("/"),
-              let ts = field("ts"), ts.allSatisfy(\.isNumber), let salt = field("s"),
-              let base = YandexCDN.url("https://" + host), base.host?.lowercased() == host.lowercased() else {
-            return nil
-        }
+    static func audioURL(_ data: Data, codec: String) -> URL? {
+        guard let route = Rendition.route(codec), let ticket = YandexTicket.parse(data),
+              let host = ticket["host"], let path = ticket["path"], let salt = ticket["s"],
+              let ts = ticket["ts"], !ts.isEmpty, ts.utf8.allSatisfy({ (48...57).contains($0) }),
+              !salt.isEmpty, path.first == "/", path.count > 1, !path.hasPrefix("//"),
+              !path.contains("#"), !path.contains("\\"),
+              let decoded = path.removingPercentEncoding,
+              decoded.rangeOfCharacter(from: .controlCharacters) == nil,
+              !decoded.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              let base = YandexCDN.url("https://" + host), base.host?.lowercased() == host.lowercased()
+        else { return nil }
         let input = "XGRlBW9FXlekgbPrRHuSiA" + path.dropFirst() + salt
         let digest = Insecure.MD5.hash(data: Data(input.utf8)).map { String(format: "%02x", $0) }.joined()
-        let route = codec.hasPrefix("aac") || codec.hasPrefix("he-aac") ? "get-aac" : "get-mp3"
         return YandexCDN.url("https://\(host)/\(route)/\(digest)/\(ts)\(path)")
     }
+
+    private func checkSession(_ epoch: Int, auth: String?) throws {
+        try Task.checkCancellation()
+        guard epoch == generation, auth == nil || token == auth else { throw CancellationError() }
+    }
+
+    /// The account is checked locally for both requests. Only api() attaches its OAuth header.
+    private func perform(_ request: URLRequest, auth: String?) async throws -> (Data, Int) {
+        let epoch = generation
+        try checkSession(epoch, auth: auth)
+        if rateLimitUntil > Date() { throw YandexError.status(429) }
+        let response: (Data, Int)
+        do {
+            response = try await send(request)
+        } catch {
+            try checkSession(epoch, auth: auth)
+            if let limit = error as? YandexThrottle {
+                rateLimitUntil = max(rateLimitUntil, limit.until)
+                throw YandexError.status(429)
+            }
+            if (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            throw error
+        }
+        try checkSession(epoch, auth: auth)
+        if response.1 == 429 {
+            rateLimitUntil = max(rateLimitUntil, Date().addingTimeInterval(60))
+            throw YandexError.status(429)
+        }
+        return response
+    }
+
     private func api(
         _ path: [String], auth: String? = nil,
         query: [String: String] = [:], form: [String: String] = [:],
         jsonBody: [String: Any]? = nil,
         allowUnchanged: Bool = false, timeout: TimeInterval = 15
     ) async throws -> YandexJSON {
-        try Task.checkCancellation()
-        if rateLimitUntil > Date() { throw YandexError.status(429) }
         guard path.allSatisfy({ part in
             !part.isEmpty && part != "." && part != ".." && !part.contains("/") && !part.contains("\\")
         }) else { throw YandexError.invalidAddress }
@@ -714,21 +757,10 @@ actor Yandex {
             request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             request.httpBody = Data(Self.encoded(form).utf8)
         }
-        let data: Data, status: Int
-        do {
-            (data, status) = try await send(request)
-        } catch let limit as YandexThrottle {
-            rateLimitUntil = max(rateLimitUntil, limit.until)
-            throw YandexError.status(429)
-        }
-        try Task.checkCancellation()
-        if let auth, auth != token { throw CancellationError() }
+        let (data, status) = try await perform(request, auth: auth)
         switch status {
         case 401: throw YandexError.signIn
         case 403: throw YandexError.denied
-        case 429:
-            rateLimitUntil = Date().addingTimeInterval(60)
-            throw YandexError.status(429)
         case 204 where request.httpMethod == "POST": return YandexJSON("ok")
         case 202 where allowUnchanged && data.isEmpty: return YandexJSON(nil)
         case 200...299: break
@@ -751,11 +783,77 @@ private struct YandexThrottle: Error {
     let until: Date
 }
 
+/// downloadInfoUrl returns the same four signed fields as either XML or JSON.
+/// Never combine a value from a malformed document with fields from another format.
+private final class YandexTicket: NSObject, XMLParserDelegate {
+    private static let names: Set<String> = ["host", "path", "ts", "s"]
+    private var fields = [String: String]()
+    private var depth = 0
+    private var active: String?
+    private var buffer = ""
+
+    static func parse(_ data: Data) -> [String: String]? {
+        guard !data.isEmpty, data.count < 64 * 1024 else { return nil }
+        let fields: [String: String]
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let object = json["result"] as? [String: Any] ?? json
+            var values = object.compactMapValues { $0 as? String }
+            // JSONSerialization bridges booleans to NSNumber too. They aren't timestamps.
+            if let timestamp = object["ts"] as? NSNumber, String(cString: timestamp.objCType) != "c" {
+                values["ts"] = timestamp.stringValue
+            }
+            fields = values
+        } else {
+            guard let text = String(data: data, encoding: .utf8), !text.contains("\0"),
+                  !text.contains("<!DOCTYPE"), !text.contains("<!ENTITY") else { return nil }
+            let parser = XMLParser(data: data)
+            let ticket = YandexTicket()
+            parser.delegate = ticket
+            parser.shouldProcessNamespaces = true
+            parser.shouldResolveExternalEntities = false
+            guard parser.parse(), parser.parserError == nil, ticket.depth == 0 else { return nil }
+            fields = ticket.fields
+        }
+        guard names.isSubset(of: fields.keys) else { return nil }
+        return fields.mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String]) {
+        depth += 1
+        guard active == nil else { return parser.abortParsing() }
+        guard depth == 2, Self.names.contains(name) else { return }
+        guard fields[name] == nil else { return parser.abortParsing() }
+        active = name
+        buffer = ""
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if active != nil { buffer.append(string) }
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA data: Data) {
+        if active != nil { buffer.append(String(decoding: data, as: UTF8.self)) }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?,
+                qualifiedName qName: String?) {
+        if depth == 2, active == name {
+            fields[name] = buffer
+            active = nil
+        }
+        depth -= 1
+    }
+}
+
 private enum YandexCDN {
     static func url(_ address: String) -> URL? {
-        guard let url = URL(string: address), url.scheme?.lowercased() == "https",
+        guard address.rangeOfCharacter(from: .controlCharacters) == nil,
+              !address.contains("\\"), let url = URL(string: address), url.scheme?.lowercased() == "https",
               url.user == nil, url.password == nil, (url.port ?? 443) == 443,
               let host = url.host?.lowercased(),
+              !host.hasPrefix("."), !host.contains(".."),
+              url.host(percentEncoded: true)?.lowercased() == host,
               ["yandex.net", "yandex.ru", "yandex.com", "yandexcloud.net"].contains(where: {
                   host == $0 || host.hasSuffix("." + $0)
               }) else { return nil }
@@ -769,11 +867,18 @@ private final class YandexRedirects: NSObject, URLSessionTaskDelegate {
         willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        // Never forward OAuth to a different origin, even another service of the same provider.
-        guard let url = request.url, YandexCDN.url(url.absoluteString) != nil,
-              task.originalRequest?.value(forHTTPHeaderField: "Authorization") == nil ||
-                url.host?.lowercased() == "api.music.yandex.net" else { return completionHandler(nil) }
-        completionHandler(request)
+        // API headers and POST bodies stay on the API origin, even on a 307/308.
+        guard let source = task.originalRequest?.url, let url = request.url,
+              YandexCDN.url(url.absoluteString) != nil else { return completionHandler(nil) }
+        if source.host?.lowercased() == "api.music.yandex.net" {
+            completionHandler(url.host?.lowercased() == "api.music.yandex.net" ? request : nil)
+        } else {
+            var ticket = request
+            ticket.setValue(nil, forHTTPHeaderField: "Authorization")
+            ticket.setValue(nil, forHTTPHeaderField: "X-Yandex-Music-Client")
+            ticket.setValue(nil, forHTTPHeaderField: "Cookie")
+            completionHandler(ticket)
+        }
     }
 }
 

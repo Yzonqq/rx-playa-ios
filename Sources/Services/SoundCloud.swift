@@ -13,6 +13,11 @@ actor SoundCloud {
     private var verifier: String?
     private var refreshJob: Task<String, Error>?
     private var generation = UUID()
+    private let publicClient: SoundCloudPublicClient
+
+    init(publicClient: SoundCloudPublicClient = .shared) {
+        self.publicClient = publicClient
+    }
 
     // MARK: OAuth 2.1 using the existing Go broker
 
@@ -22,7 +27,7 @@ actor SoundCloud {
         let expiry: Date
     }
 
-    private static func broker(_ action: String, fields: [String: String]? = nil) async throws -> Row {
+    private static func broker(_ action: String, fields: [String: String]? = nil) async throws -> sending Row {
         guard let raw = SocialHTTP.config("RXMusicBackend"),
               let base = URL(string: raw), SocialHTTP.safeURL(base),
               base.query == nil, base.fragment == nil else {
@@ -145,39 +150,44 @@ actor SoundCloud {
         try SocialHTTP.makeURL(mode.root + "/" + path, query)
     }
 
-    private func request(_ url: URL, mode: Mode, method: String = "GET") async throws -> Any {
-        guard SocialHTTP.safeURL(url), let host = url.host?.lowercased() else { throw Failure.invalid }
-        var request = URLRequest(url: url)
-        switch mode {
-        case .account:
-            guard host == "api.soundcloud.com" else { throw Failure.invalid }
-            let value = try await token()
-            request.setValue("OAuth " + value, forHTTPHeaderField: "Authorization")
-        case .publicCatalog:
-            guard host == "api-v2.soundcloud.com" || host == "api-media.soundcloud.com" ||
-                    host.hasSuffix(".api-media.soundcloud.com"), method == "GET" else { throw Failure.invalid }
-            guard let client = SocialHTTP.config("SoundCloudPublicClientID") else { throw Self.connect }
-            request.url = try SocialHTTP.makeURL(url.absoluteString, ["client_id": client])
-        }
-        request.httpMethod = method
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+    private func publicResponse(_ url: URL) async throws -> SoundCloudPublicClient.Response {
         let current = generation
+        let result = try await publicClient.response(for: url, configured: SocialHTTP.config("SoundCloudPublicClientID"))
+        guard current == generation else { throw CancellationError() }
+        return result
+    }
+
+    private func request(_ url: URL, mode: Mode, method: String = "GET") async throws -> Any {
+        guard SocialHTTP.safeURL(url), !SocialHTTP.hasCredentials(url) else { throw Failure.invalid }
+        if mode == .publicCatalog {
+            guard method == "GET" else { throw Failure.invalid }
+            let response = try await publicResponse(url)
+            guard (200...299).contains(response.status) else { throw Failure.status(response.status) }
+            return try JSONSerialization.jsonObject(with: response.data)
+        }
+        guard url.host?.lowercased() == "api.soundcloud.com" else { throw Failure.invalid }
+        let current = generation
+        var value = try await token()
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.httpMethod = method
+        request.setValue(SocialHTTP.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         var retry = 0
         var refreshed = false
         while true {
             try Task.checkCancellation()
             guard current == generation else { throw CancellationError() }
+            request.setValue("OAuth " + value, forHTTPHeaderField: "Authorization")
             do {
                 let data = try await SocialHTTP.json(request)
                 guard current == generation else { throw CancellationError() }
                 return data
             } catch Failure.status(let code) {
-                if code == 401, mode == .account, !refreshed {
+                guard current == generation else { throw CancellationError() }
+                if code == 401, !refreshed {
                     refreshed = true
-                    let previous = request.value(forHTTPHeaderField: "Authorization")?.dropFirst(6)
-                    let updated = try await token(rejected: previous.map { String($0) })
-                    request.setValue("OAuth " + updated, forHTTPHeaderField: "Authorization")
-                } else if method == "GET", retry < 2, code == 429 || (500...599).contains(code) {
+                    value = try await token(rejected: value)
+                } else if method == "GET", retry < 2, (500...599).contains(code) {
                     retry += 1
                     try await Task.sleep(nanoseconds: UInt64(retry) * 300_000_000)
                 } else { throw Failure.status(code) }
@@ -280,7 +290,8 @@ actor SoundCloud {
         let artwork = SocialHTTP.https(cover, hosts: mediaDomains)
         return Track(source: .soundcloud, key: urn, title: title, artist: artist,
                      album: SocialHTTP.text(publisher?["album_title"]) ?? "",
-                     duration: SocialHTTP.seconds(raw["duration"]) / 1000, artwork: artwork,
+                     duration: max(SocialHTTP.seconds(raw["duration"]), SocialHTTP.seconds(raw["full_duration"])) / 1000,
+                     artwork: artwork,
                      permalink: link, isrc: SocialHTTP.text(raw["isrc"]) ?? SocialHTTP.text(publisher?["isrc"]),
                      bpm: SocialHTTP.bpm(raw["bpm"]) ?? SocialHTTP.bpm(publisher?["bpm"]),
                      instrumental: (raw["instrumental"] ?? publisher?["is_instrumental"]) as? Bool,
@@ -459,6 +470,7 @@ actor SoundCloud {
     private static let officialFormats = [
         ("hls_aac_256_url", "AAC · 256 Кбит/с"),
         ("hls_aac_160_url", "AAC · 160 Кбит/с"),
+        ("http_mp3_128_url", "MP3 · 128 Кбит/с"),
         ("hls_mp3_128_url", "MP3 · 128 Кбит/с"),
         ("hls_aac_96_url", "AAC · 96 Кбит/с"),
         ("preview_mp3_128_url", "MP3 · фрагмент")
@@ -466,21 +478,36 @@ actor SoundCloud {
 
     static func streams(_ row: [String: Any]) -> [Stream] {
         officialFormats.compactMap { field, quality -> Stream? in
-            guard let url = SocialHTTP.https(row[field], hosts: mediaDomains) else { return nil }
-            return Stream(url: url, quality: quality)
+            guard let url = SocialHTTP.https(row[field], hosts: mediaDomains),
+                  !SocialHTTP.hasCredentials(url) else { return nil }
+            return Stream(url: url, quality: field.hasPrefix("hls_") ? quality + " · HLS" : quality)
         }
+    }
+
+    static func mediaURL(_ value: Any?, hls: Bool) -> URL? {
+        guard let url = SocialHTTP.https(value, hosts: ["sndcdn.com", "soundcloud.cloud", "media.soundcloud.com"]),
+              !url.path.isEmpty, url.path != "/", !SocialHTTP.hasCredentials(url),
+              !url.absoluteString.lowercased().contains("track_authorization=") else { return nil }
+        let ext = url.pathExtension.lowercased()
+        if hls { return ext == "m3u8" ? url : nil }
+        return ["m3u8", "m3u", "mpd", "html", "js", "json", "txt"].contains(ext) ? nil : url
     }
 
     /// Some API responses contain an authenticated 302, others already contain
     /// a signed CDN link. Never pass the SoundCloud token to AVFoundation or a CDN.
     private func resolveRedirect(_ stream: Stream) async throws -> Stream {
-        guard stream.url.host == "api.soundcloud.com" else { return stream }
+        let hls = stream.quality.contains("HLS")
+        guard stream.url.host?.lowercased() == "api.soundcloud.com" else {
+            guard Self.mediaURL(stream.url.absoluteString, hls: hls) != nil else { throw Failure.invalid }
+            return stream
+        }
         guard stream.url.path.hasPrefix("/tracks/"), stream.url.path.contains("/streams/") else {
             throw Failure.invalid
         }
         var value = try await token()
         for attempt in 0...1 {
-            var request = URLRequest(url: stream.url)
+            var request = URLRequest(url: stream.url, timeoutInterval: 10)
+            request.setValue(SocialHTTP.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("OAuth " + value, forHTTPHeaderField: "Authorization")
             let (_, response) = try await SocialRedirects.session.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw Failure.invalid }
@@ -488,9 +515,10 @@ actor SoundCloud {
                 value = try await token(rejected: value)
                 continue
             }
-            guard (300...399).contains(http.statusCode),
-                  let url = SocialHTTP.https(http.value(forHTTPHeaderField: "Location"), hosts: Self.mediaDomains),
-                  url.host != "api.soundcloud.com" else { throw Self.unavailable }
+            guard (300...399).contains(http.statusCode) else { throw Failure.status(http.statusCode) }
+            guard let url = Self.mediaURL(http.value(forHTTPHeaderField: "Location"), hls: hls) else {
+                throw Self.unavailable
+            }
             return Stream(url: url, quality: stream.quality)
         }
         throw Self.unavailable
@@ -509,6 +537,8 @@ actor SoundCloud {
         for stream in Self.streams(row) {
             do {
                 return try await resolveRedirect(stream)
+            } catch Failure.status(let status) where [401, 403, 429].contains(status) {
+                throw Failure.status(status)
             } catch {
                 try Task.checkCancellation()
                 last = error
@@ -517,43 +547,285 @@ actor SoundCloud {
         throw last
     }
 
-    private func publicStream(_ link: URL?, expected: String) async throws -> Stream {
+    private struct Transcoding {
+        let url: URL
+        let hls: Bool
+        let quality: String
+        let priority: Int
+
+        init?(_ row: Row) {
+            guard row["snipped"] as? Bool != true,
+                  let format = row["format"] as? Row,
+                  let transport = SocialHTTP.text(format["protocol"])?.lowercased(),
+                  ["progressive", "hls"].contains(transport),
+                  let raw = SocialHTTP.text(row["url"]), let target = URL(string: raw),
+                  SoundCloudPublicClient.permittedAPI(target),
+                  target.path.contains("/media/") || target.path.contains("/stream/") else { return nil }
+            let preset = SocialHTTP.text(row["preset"])?.lowercased() ?? ""
+            let rawMime = SocialHTTP.text(format["mime_type"])?.lowercased() ?? ""
+            let mime = rawMime.components(separatedBy: ";")[0].trimmed
+            let aac = ["audio/mp4", "audio/aac", "audio/x-m4a"].contains(mime)
+            let mp3 = mime == "audio/mpeg" || mime == "audio/mp3"
+            let manifest = transport == "hls" && ["application/x-mpegurl", "application/vnd.apple.mpegurl", "audio/mpegurl", "audio/x-mpegurl"].contains(mime)
+            let known = preset.hasPrefix("aac_") || preset.hasPrefix("mp3_") || preset.hasPrefix("abr_")
+            guard aac || mp3 || manifest || (mime.isEmpty && known) else { return nil }
+            let bitrate = [256, 160, 128, 96].first { preset.contains("_" + String($0)) }
+            let codec = aac || preset.hasPrefix("aac_") ? "AAC" : (mp3 || preset.hasPrefix("mp3_") ? "MP3" : "")
+            let hls = transport == "hls"
+            let parts = [codec, bitrate.map { "\($0) Кбит/с" } ?? "", hls ? "HLS" : ""]
+            self.url = target
+            self.hls = hls
+            self.quality = parts.filter { !$0.isEmpty }.joined(separator: " · ")
+            self.priority = (bitrate ?? 0) * 2 + (hls ? 0 : 1)
+        }
+    }
+
+    func publicStream(_ link: URL?, expected: String) async throws -> Stream {
         let root: Row
         if let link {
+            guard SocialHTTP.https(link.absoluteString, hosts: ["soundcloud.com"]) != nil else { throw Failure.invalid }
             root = try await get(.publicCatalog, "resolve", ["url": link.absoluteString])
         } else {
-            // Listen Together shares only stable IDs, never a peer's private URL.
-            guard let id = expected.split(separator: ":").last else { throw Failure.invalid }
+            guard let id = expected.split(separator: ":").last, UInt64(id) != nil else { throw Failure.invalid }
             let url = try endpoint(.publicCatalog, "tracks", ["ids": String(id)])
-            let rows = try await request(url, mode: .publicCatalog) as? [Row]
+            let raw = try await request(url, mode: .publicCatalog)
+            let rows = raw as? [Row] ?? (raw as? Row)?["collection"] as? [Row]
             guard let row = rows?.first else { throw Self.unavailable }
             root = row
         }
-        let policy = SocialHTTP.text(root["policy"])?.uppercased() ?? ""
+        let policy = SocialHTTP.text(root["policy"])?.uppercased() ?? "ALLOW"
+        let access = SocialHTTP.text(root["access"])?.lowercased() ?? "playable"
         guard Self.urn(root, type: "tracks") == expected, root["kind"] as? String == "track",
-              root["streamable"] as? Bool != false, !["BLOCK", "SNIP"].contains(policy),
+              root["streamable"] as? Bool != false, root["sharing"] as? String != "private",
+              policy == "ALLOW", access == "playable",
               let media = root["media"] as? Row, let rows = media["transcodings"] as? [Row]
         else { throw Self.unavailable }
-        let formats = [("aac_256k", "AAC · 256 Кбит/с"), ("aac_160k", "AAC · 160 Кбит/с"),
-                       ("mp3_128", "MP3 · 128 Кбит/с"), ("aac_96k", "AAC · 96 Кбит/с"), ("abr_sq", "HLS")]
+        let candidates = rows.compactMap(Transcoding.init).sorted { $0.priority > $1.priority }
         var fields: [String: String] = [:]
         fields["track_authorization"] = SocialHTTP.text(root["track_authorization"])
-        for (prefix, quality) in formats {
-            for row in rows {
-                guard let format = row["format"] as? Row, format["protocol"] as? String == "hls",
-                      SocialHTTP.text(row["preset"])?.hasPrefix(prefix) == true,
-                      let url = SocialHTTP.https(row["url"], hosts: ["api-v2.soundcloud.com", "api-media.soundcloud.com"])
-                else { continue }
+        for candidate in candidates {
+            try Task.checkCancellation()
+            do {
+                let target = try SocialHTTP.makeURL(candidate.url.absoluteString, fields)
+                let response = try await publicResponse(target)
+                let raw: String?
+                switch response.status {
+                case 200...299:
+                    let result = try JSONSerialization.jsonObject(with: response.data) as? Row
+                    raw = SocialHTTP.text(result?["url"])
+                case 301, 302, 303, 307, 308: raw = response.location
+                default: throw Failure.status(response.status)
+                }
+                if let url = Self.mediaURL(raw, hls: candidate.hls) {
+                    return Stream(url: url, quality: candidate.quality)
+                }
+            } catch Failure.status(let code) where [401, 403, 429].contains(code) {
+                throw Failure.status(code)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
                 try Task.checkCancellation()
-                do {
-                    let target = try SocialHTTP.makeURL(url.absoluteString, fields)
-                    let result = try await request(target, mode: .publicCatalog) as? Row
-                    if let media = SocialHTTP.https(result?["url"], hosts: Self.mediaDomains) {
-                        return Stream(url: media, quality: quality)
-                    }
-                } catch { try Task.checkCancellation() }
             }
         }
         throw Self.unavailable
+    }
+}
+
+/// A public web client identifier is separate from the user's account. Neither
+/// the site nor the asset requests share cookies, credentials or redirects.
+actor SoundCloudPublicClient {
+    struct Response: Sendable {
+        let status: Int
+        let data: Data
+        var location: String? = nil
+    }
+    typealias Fetch = @Sendable (URLRequest) async throws -> Response
+    private typealias Failure = SocialHTTP.Failure
+    private struct Cached: Codable {
+        let identifier: String
+        let replaced: String?
+        let expires: Date
+    }
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    static let shared = SoundCloudPublicClient(persistent: true)
+    private static let storeKey = "soundcloud.public.identifier.v1"
+    private static let missing = Failure.message("Не удалось обновить публичный каталог SoundCloud. Повторите позже или укажите свой Public Client ID.")
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = 7
+        config.timeoutIntervalForResource = 12
+        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }()
+
+    private let fetch: Fetch
+    private let persistent: Bool
+    private var cached: Cached?
+    private var resolving: Task<String, Error>?
+    private var retryAfter = Date.distantPast
+
+    init(persistent: Bool = false, fetch: Fetch? = nil) {
+        self.persistent = persistent
+        self.fetch = fetch ?? { request in
+            let (data, response) = try await Self.session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw Failure.invalid }
+            return Response(status: http.statusCode, data: data, location: http.value(forHTTPHeaderField: "Location"))
+        }
+        if persistent, let data = UserDefaults.standard.data(forKey: Self.storeKey),
+           let stored = try? JSONDecoder().decode(Cached.self, from: data),
+           Self.valid(stored.identifier), stored.expires > Date() {
+            cached = stored
+        }
+    }
+
+    static func valid(_ value: String) -> Bool {
+        value.utf8.count == 32 && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+        }
+    }
+
+    static func assets(_ html: String) -> [URL] {
+        let pattern = #"<script\b[^>]*?\ssrc\s*=\s*['"]((?:https:)?//a-v2\.sndcdn\.com/assets/[A-Za-z0-9._-]+\.js(?:\?[A-Za-z0-9=&._~-]*)?)['"]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let source = html as NSString
+        var seen = Set<URL>()
+        return regex.matches(in: html, range: NSRange(location: 0, length: source.length)).compactMap { match in
+            let path = source.substring(with: match.range(at: 1))
+            guard let url = URL(string: path.hasPrefix("//") ? "https:" + path : path),
+                  SocialHTTP.safeURL(url), url.host?.lowercased() == "a-v2.sndcdn.com",
+                  url.path.hasPrefix("/assets/"), url.pathExtension == "js",
+                  !SocialHTTP.hasCredentials(url), seen.insert(url).inserted else { return nil }
+            return url
+        }
+    }
+
+    static func publicID(in script: String) -> String? {
+        let pattern = #"\bclient_id["']?\s*:\s*["']([a-zA-Z0-9]{32})["']"#
+        let text = script as NSString
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: script, range: NSRange(location: 0, length: text.length))
+        else { return nil }
+        return text.substring(with: match.range(at: 1))
+    }
+
+    private static func makeRequest(_ url: URL, accepting: String) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 7)
+        request.httpShouldHandleCookies = false
+        // The mobile HTML shell uses different scripts and a different host.
+        // Ask for the same public web catalogue on all devices.
+        request.setValue("RXPlaya-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue(accepting, forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    private static func discover(_ fetch: @escaping Fetch) async throws -> String {
+        let homepage = try SocialHTTP.makeURL("https://soundcloud.com/")
+        let response = try await fetch(makeRequest(homepage, accepting: "text/html"))
+        guard response.status == 200, response.data.count <= 4_000_000 else { throw missing }
+        let urls = Array(assets(String(decoding: response.data, as: UTF8.self)).reversed())
+        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        // Inspect only referenced application bundles, starting at the end of
+        // the document. At most two downloads may be in flight.
+        for start in stride(from: 0, to: urls.count, by: 2) {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { break }
+            let found = await withTaskGroup(of: String?.self, returning: String?.self) { tasks in
+                for url in urls[start..<min(urls.count, start + 2)] {
+                    tasks.addTask {
+                        guard !Task.isCancelled,
+                              let page = try? await fetch(makeRequest(url, accepting: "application/javascript, */*;q=0.5")),
+                              page.status == 200, page.data.count <= 8_000_000, !Task.isCancelled else { return nil }
+                        return publicID(in: String(decoding: page.data, as: UTF8.self))
+                    }
+                }
+                for await result in tasks {
+                    if let result { tasks.cancelAll(); return result }
+                }
+                return nil
+            }
+            if let found { return found }
+        }
+        throw missing
+    }
+
+    func identifier(configured: String?, replacing rejected: String? = nil) async throws -> String {
+        let manual = configured.flatMap { Self.valid($0) ? $0 : nil }
+        if let resolving { return try await resolving.value }
+        let now = Date()
+        if let manual, cached?.replaced != manual, manual != rejected { return manual }
+        if let cached, cached.expires > now, cached.identifier != rejected { return cached.identifier }
+        guard now >= retryAfter else { throw Self.missing }
+        let job = Task<String, Error> {
+            defer { resolving = nil }
+            do {
+                let fresh = try await Self.discover(fetch)
+                let value = Cached(identifier: fresh, replaced: manual, expires: Date().addingTimeInterval(12 * 3600))
+                cached = value
+                if persistent, let data = try? JSONEncoder().encode(value) {
+                    UserDefaults.standard.set(data, forKey: Self.storeKey)
+                }
+                if fresh == rejected { retryAfter = Date().addingTimeInterval(60) }
+                return fresh
+            } catch {
+                retryAfter = Date().addingTimeInterval(30)
+                throw error
+            }
+        }
+        resolving = job
+        return try await job.value
+    }
+
+    static func permittedAPI(_ url: URL) -> Bool {
+        guard SocialHTTP.safeURL(url), !SocialHTTP.hasCredentials(url), let host = url.host?.lowercased() else {
+            return false
+        }
+        return host == "api-v2.soundcloud.com" || host == "api-media.soundcloud.com" ||
+            host.hasSuffix(".api-media.soundcloud.com")
+    }
+
+    /// A generic 401 or 403 on a catalogue endpoint may indicate a rotated
+    /// public identifier. Media restrictions and explicit denials are final.
+    private static func canRefresh(_ response: Response, url: URL) -> Bool {
+        guard url.host?.lowercased() == "api-v2.soundcloud.com",
+              response.status == 401 || response.status == 403 else { return false }
+        let message = String(decoding: response.data.prefix(4096), as: UTF8.self).lowercased()
+        if ["blocked", "restricted", "not available", "not permitted", "denied", "copyright",
+            "subscription", "private", "geo_block", "rate limit"].contains(where: { message.contains($0) }) {
+            return false
+        }
+        if message.contains("client_id") || message.contains("invalid_client") { return true }
+        return url.path == "/resolve" || url.path == "/tracks" ||
+            url.path.hasPrefix("/search/") || url.path.hasPrefix("/users/")
+    }
+
+    func response(for url: URL, configured: String?) async throws -> Response {
+        guard Self.permittedAPI(url) else { throw Failure.invalid }
+        try Task.checkCancellation()
+        var client = try await identifier(configured: configured)
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            let target = try SocialHTTP.makeURL(url.absoluteString, ["client_id": client])
+            let response = try await fetch(Self.makeRequest(target, accepting: "application/json"))
+            try Task.checkCancellation()
+            if attempt == 0, Self.canRefresh(response, url: url) {
+                let fresh = try await identifier(configured: configured, replacing: client)
+                guard fresh != client else { throw Failure.status(response.status) }
+                client = fresh
+                continue
+            }
+            return response
+        }
+        throw Failure.invalid
     }
 }

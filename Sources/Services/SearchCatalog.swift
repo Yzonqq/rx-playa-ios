@@ -18,6 +18,8 @@ struct SearchBatch: Sendable {
     var entities: [SearchEntity] = []
     var next: String?
     var error: String?
+    var webArtists: [SearchEntity] = []
+    var webAlbums: [SearchEntity] = []
 }
 
 /// Each search endpoint has its own cursor. VK and YouTube artists reuse
@@ -63,6 +65,8 @@ struct SearchPage: Sendable {
             return
         }
         items += page.items
+        artists += page.webArtists
+        albums += page.webAlbums
         if category == .artist { artists += page.entities }
         if category == .album {
             if source == .youtube { videoLists += page.entities }
@@ -102,6 +106,16 @@ extension Catalog {
                   progress: (@MainActor @Sendable (SearchPage) -> Void)? = nil) async -> SearchPage {
         let term = query.trimmed
         guard !term.isEmpty else { return SearchPage() }
+        if (source == nil || source == .spotify), let key = PublicCatalog.spotifyID(term) {
+            do {
+                let hits = try await PublicCatalog.spotifyEmbed(key)
+                return SearchPage(items: hits)
+            } catch {
+                return SearchPage(messages: ["Spotify · Не удалось прочитать публичную карточку трека."])
+            }
+        }
+        let spotifyGuest = AccountIntegration.profile(.spotify) == nil
+        let youtubeGuest = AccountIntegration.profile(.google) == nil && SocialHTTP.config("YouTubeAPIKey") == nil
         var result = previous ?? SearchPage()
         result.messages = []
         if previous == nil && (source == nil || source == .local) { result.items = local.matching(term) }
@@ -111,17 +125,15 @@ extension Catalog {
             if let previous { return previous.cursors.keys.contains { $0.source == provider } }
             if source != nil { return true }
             switch provider {
-            case .yandex: return true
+            case .yandex, .soundcloud, .spotify, .youtube: return true
             case .vk: return Keychain.read("vk") != nil
-            case .soundcloud:
-                return Keychain.read("soundcloud") != nil || SocialHTTP.config("SoundCloudPublicClientID") != nil
-            case .spotify: return AccountIntegration.profile(.spotify) != nil
-            case .youtube:
-                return AccountIntegration.profile(.google) != nil || SocialHTTP.config("YouTubeAPIKey") != nil
             case .local: return false
             }
         }
         let lanes = providers.flatMap { SearchLane.lanes(for: $0) }.filter { lane in
+            // Guest listing contains tracks, artists and albums in one DOM.
+            if spotifyGuest && lane.source == .spotify && (lane.category != .track || previous != nil) { return false }
+            if youtubeGuest && lane.source == .youtube && lane.category == .album { return false }
             if let previous, previous.cursors[lane] == nil { return false }
             if let category { return lane.supports(category) }
             return true
@@ -132,7 +144,22 @@ extension Catalog {
                 group.addTask {
                     do {
                         try Task.checkCancellation()
-                        let batch = try await lookup(term, source: lane.source, category: lane.category, cursor: cursor)
+                        let batch = try await CatalogDeadline.run(10) {
+                            if spotifyGuest && lane.source == .spotify {
+                                return try await SpotifyWebSearch().search(term)
+                            }
+                            if lane.source == .spotify && lane.category == .track && cursor == nil {
+                                do {
+                                    return try await CatalogDeadline.run(4) {
+                                        try await lookup(term, source: .spotify, category: .track, cursor: nil)
+                                    }
+                                } catch {
+                                    try Task.checkCancellation()
+                                    return try await SpotifyWebSearch().search(term)
+                                }
+                            }
+                            return try await lookup(term, source: lane.source, category: lane.category, cursor: cursor)
+                        }
                         return (lane, batch)
                     } catch {
                         return (lane, SearchBatch(error: error.localizedDescription))
@@ -198,7 +225,7 @@ extension Catalog {
             "text": query, "type": type, "page": String(page), "nocorrect": "false"
         ])
         var request = URLRequest(url: url)
-        request.setValue(SocialHTTP.config("YandexMusicClient") ?? "RXPlaya-iOS/1.0",
+        request.setValue(SocialHTTP.config("YandexMusicClient") ?? Yandex.defaultClient,
                          forHTTPHeaderField: "X-Yandex-Music-Client")
         if let token = Keychain.read("yandex"), token.rangeOfCharacter(from: .newlines) == nil {
             request.setValue("OAuth " + token, forHTTPHeaderField: "Authorization")
@@ -239,6 +266,11 @@ extension Catalog {
     }
 
     func spotifyCharts() async throws -> [Track] {
-        try await AccountIntegration.shared.spotifyTracks(.playlist(AccountIntegration.spotifyChartID))
+        let id = AccountIntegration.spotifyChartID
+        if AccountIntegration.profile(.spotify) != nil {
+            do { return try await AccountIntegration.shared.spotifyTracks(.playlist(id)) }
+            catch { try Task.checkCancellation() }
+        }
+        return try await PublicCatalog.spotifyEmbed(id, playlist: true)
     }
 }
