@@ -30,7 +30,7 @@ actor Yandex {
         self.credential = credential
         self.signingKey = signingKey
         self.preferences = preferences
-        self.client = Self.setting("YandexMusicClient") ?? "RXPlaya-iOS/1.0"
+        self.client = Self.setting("YandexMusicClient") ?? "YandexMusicAndroid/24023621"
         if let transport {
             self.send = transport
         } else {
@@ -659,12 +659,17 @@ actor Yandex {
     }
 
     /// The download-info ticket is short lived. Its checksum is part of the CDN path.
-    static func audioURL(_ data: Data, codec: String) -> URL? {
-        guard data.count < 64 * 1024, let xml = String(data: data, encoding: .utf8) else { return nil }
+        static func audioURL(_ data: Data, codec: String) -> URL? {
+        guard data.count < 64 * 1024, let text = String(data: data, encoding: .utf8) else { return nil }
         func field(_ name: String) -> String? {
-            guard let start = xml.range(of: "<\(name)>")?.upperBound,
-                  let end = xml.range(of: "</\(name)>", range: start..<xml.endIndex)?.lowerBound else { return nil }
-            let value = xml[start..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let val = json[name] as? String, !val.isEmpty {
+                return val
+            }
+            guard let startTag = text.range(of: "<\(name)"),
+                  let gt = text[startTag.upperBound...].range(of: ">"),
+                  let end = text.range(of: "</\(name)>", range: gt.upperBound..<text.endIndex) else { return nil }
+            let value = text[gt.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
             return value.isEmpty ? nil : value
         }
         guard let host = field("host"), let path = field("path"), path.hasPrefix("/"),
@@ -677,7 +682,6 @@ actor Yandex {
         let route = codec.hasPrefix("aac") || codec.hasPrefix("he-aac") ? "get-aac" : "get-mp3"
         return YandexCDN.url("https://\(host)/\(route)/\(digest)/\(ts)\(path)")
     }
-
     private func api(
         _ path: [String], auth: String? = nil,
         query: [String: String] = [:], form: [String: String] = [:],
