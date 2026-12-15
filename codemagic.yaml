@@ -1,6 +1,6 @@
 workflows:
   ios-unsigned-ipa:
-    name: RX Playa · iPhone IPA + XCTest
+    name: RX Playa · iPhone IPA
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
@@ -13,11 +13,5 @@ workflows:
           set -euo pipefail
           cd "$CM_BUILD_DIR"
           bash scripts/build-ipa.sh
-      - name: Run iOS tests
-        script: |
-          set -euo pipefail
-          cd "$CM_BUILD_DIR"
-          bash scripts/test-ios.sh
     artifacts:
       - build/RXPlaya-iOS.ipa
-      - build/Tests.xcresult

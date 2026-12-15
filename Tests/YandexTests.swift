@@ -54,10 +54,11 @@ final class YandexTests: XCTestCase {
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
             XCTAssertTrue(request.url?.absoluteString.contains("%2B") == true)
             XCTAssertEqual(request.query("text"), "A+B & Я")
-            return (Data(#"{"result":{"tracks":{"results":[{"id":7,"title":"Track","artists":[{"name":"Artist"}]}]}}}"#.utf8), 200)
+            return (Data(#"{"result":{"tracks":{"results":[{"id":7,"title":"Track","artists":[{"name":"Artist"},{"name":"ARTIST"},{"name":"Guest"}]}]}}}"#.utf8), 200)
         })
         let rows = try await api.search(" A+B & Я ")
         XCTAssertEqual(rows.map(\.key), ["7"])
+        XCTAssertEqual(rows.first?.artist, "Artist, Guest")
     }
 
     func testPlaylistPreservesNestedTracksInServiceOrder() async throws {
@@ -261,6 +262,137 @@ final class YandexTests: XCTestCase {
             })
             let stream = try await api.stream(track, lossless: true)
             XCTAssertEqual(stream.quality, mode == "raw" ? "FLAC" : "MP3")
+        }
+    }
+
+    func testHexadecimalStorageTimestampSurvivesXMLAndJSON() {
+        let documents = [
+            "<download-info><host>storage.yandex.net</host><path>/file</path><ts>01a234b5c6e7</ts><s>fixture</s></download-info>",
+            #"{"host":"storage.yandex.net","path":"/file","ts":"01a234b5c6e7","s":"fixture"}"#
+        ]
+        for body in documents {
+            let url = Yandex.audioURL(Data(body.utf8), codec: "mp3")
+            XCTAssertEqual(url?.absoluteString, "https://storage.yandex.net/get-mp3/08874fbe509b57c5997a13779e420230/01a234b5c6e7/file")
+        }
+    }
+
+    func testFileInfoCanonicalHMAC() {
+        let fields = Yandex.fileInfoFields(id: "77", timestamp: "1700000000", quality: "hq",
+                                           codecs: ["aac-mp4", "he-aac-mp4", "aac", "he-aac", "mp3"], key: "test-only")
+        // Independent HMAC-SHA256 vector, including the transport, with no commas or base64 padding.
+        XCTAssertEqual(fields["sign"], "2drxzBgMVN6WcUqeP9Pkdw2zZZHGGtqoMyij2U6G8io")
+        XCTAssertEqual(fields["codecs"], "aac-mp4,he-aac-mp4,aac,he-aac,mp3")
+    }
+
+    func testEncryptedAndPreviewOnlyDownloadInfoFallBackToSignedHQ() async throws {
+        let api = Yandex(credential: { "fixture" }, signingKey: { "test-only" }, transport: { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "OAuth fixture")
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Yandex-Music-Client"))
+            if request.url?.path == "/tracks/77/download-info" {
+                let body = """
+                {"result":[
+                    {"transport":"encraw","codec":"mp3","url":"https://storage.yandex.net/encrypted"},
+                    {"transport":"raw","codec":"mp3","preview":true,"url":"https://storage.yandex.net/sample"}
+                ]}
+                """
+                return (Data(body.utf8), 200)
+            }
+            XCTAssertEqual(request.url?.path, "/get-file-info")
+            XCTAssertEqual(request.query("trackId"), "77")
+            XCTAssertEqual(request.query("transports"), "raw")
+            XCTAssertEqual(request.query("quality"), "hq")
+            XCTAssertEqual(request.query("codecs"), "aac-mp4,he-aac-mp4,aac,he-aac,mp3")
+            XCTAssertNotNil(request.query("ts").flatMap(Int.init))
+            XCTAssertEqual(request.query("sign")?.count, 43)
+            XCTAssertFalse(request.url?.absoluteString.contains("test-only") ?? true)
+            XCTAssertFalse(request.url?.absoluteString.contains("+") ?? true)
+            let body = """
+            {"result":{"downloadInfo":{"transport":"raw","codec":"aac-mp4","bitrate":256000,
+                "urls":["https://storage.yandex.net.example.org/leak","https://storage.yandex.net/full"]}}}
+            """
+            return (Data(body.utf8), 200)
+        })
+        let track = Track(source: .yandex, key: "77:42", title: "Трек", artist: "Артист")
+        let stream = try await api.stream(track, lossless: false)
+        XCTAssertEqual(stream.url.absoluteString, "https://storage.yandex.net/full")
+        XCTAssertEqual(stream.quality, "AAC-MP4 · 256 кбит/с")
+        XCTAssertTrue(stream.headers.isEmpty)
+    }
+
+    func testDiagnosticIncludesBothStagesWithoutSignedURLOrCredentials() async {
+        let api = Yandex(credential: { "user-private" }, signingKey: { "client-private" }, transport: { request in
+            if request.url?.path == "/tracks/77/download-info" {
+                return (Data(#"{"result":[{"preview":true,"codec":"mp3"}]}"#.utf8), 200)
+            }
+            XCTAssertEqual(request.url?.path, "/get-file-info")
+            let json = """
+            {"error":{"name":"bad-signature","message":"user-private client-private https://storage.yandex.net/file?sign=private"}}
+            """
+            return (Data(json.utf8), 403)
+        })
+        let track = Track(source: .yandex, key: "77", title: "Трек", artist: "Артист")
+        do {
+            _ = try await api.stream(track, lossless: false)
+            XCTFail("No full recording was returned")
+        } catch {
+            let text = error.localizedDescription
+            for part in ["download-info", "HTTP 200", "preview", "get-file-info", "HTTP 403", "bad-signature"] {
+                XCTAssertTrue(text.contains(part), part)
+            }
+            for part in ["private", "storage.yandex.net", "sign="] { XCTAssertFalse(text.contains(part)) }
+        }
+    }
+
+    func testTicketErrorAndAbsentKeyHaveDistinctDiagnostics() async {
+        let api = Yandex(credential: { "fixture" }, signingKey: { nil }, transport: { request in
+            if request.url?.path == "/tracks/77/download-info" {
+                let body = #"{"result":[{"codec":"mp3","downloadInfoUrl":"https://storage.yandex.net/info"}]}"#
+                return (Data(body.utf8), 200)
+            }
+            XCTAssertEqual(request.url?.path, "/info")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return (Data(#"{"error":{"message":"Ticket expired"}}"#.utf8), 404)
+        })
+        let track = Track(source: .yandex, key: "77", title: "Трек", artist: "Артист")
+        do {
+            _ = try await api.stream(track, lossless: true)
+            XCTFail("A missing storage ticket cannot be played")
+        } catch {
+            let text = error.localizedDescription
+            for part in ["HTTP 200", "билет HTTP 404", "Ticket expired", "нет ключа подписи"] {
+                XCTAssertTrue(text.contains(part), part)
+            }
+        }
+    }
+
+    func testEndpointSpecificForbiddenStillAllowsSignedCompressedAudio() async throws {
+        let api = Yandex(credential: { "fixture" }, signingKey: { "test-only" }, transport: { request in
+            if request.url?.path == "/get-file-info", request.query("quality") == "hq" {
+                let body = #"{"result":{"downloadInfo":{"transport":"raw","codec":"mp3","url":"https://storage.yandex.net/hq"}}}"#
+                return (Data(body.utf8), 200)
+            }
+            return (Data(#"{"error":{"name":"forbidden"}}"#.utf8), 403)
+        })
+        let track = Track(source: .yandex, key: "77", title: "Трек", artist: "Артист")
+        let stream = try await api.stream(track, lossless: true)
+        XCTAssertEqual(stream.url.absoluteString, "https://storage.yandex.net/hq")
+        XCTAssertEqual(stream.quality, "MP3")
+    }
+
+    func testSignedFileInfoHonorsPreviewOnParentObject() async {
+        let api = Yandex(credential: { "fixture" }, signingKey: { "test-only" }, transport: { request in
+            if request.url?.path == "/tracks/77/download-info" { return (Data(#"{"result":[]}"#.utf8), 200) }
+            let body = #"{"result":{"preview":true,"downloadInfo":{"transport":"raw","codec":"mp3","url":"https://storage.yandex.net/sample"}}}"#
+            return (Data(body.utf8), 200)
+        })
+        let track = Track(source: .yandex, key: "77", title: "Трек", artist: "Артист")
+        do {
+            _ = try await api.stream(track, lossless: false)
+            XCTFail("Parent preview flag must override a direct raw URL")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("preview"))
+            XCTAssertTrue(error.localizedDescription.contains("пустой список"))
         }
     }
 

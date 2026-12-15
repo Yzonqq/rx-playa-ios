@@ -542,7 +542,11 @@ actor Yandex {
         let item = row["track"].value == nil ? row : row["track"]
         guard let id = item["id", "realId", "real_id"].string ?? row["id"].string,
               let title = item["title"].string else { return nil }
-        let artists = (item["artists"].array ?? []).compactMap { $0["name"].string }
+        var seen = Set<String>()
+        let artists = (item["artists"].array ?? []).compactMap { $0["name"].string }.filter {
+            let name = $0.folded
+            return seen.insert(name.isEmpty ? $0 : name).inserted
+        }
         let name = artists.isEmpty ? item["ugcArtistName", "ugc_artist_name"].string : artists.joined(separator: ", ")
         guard let artist = name else { return nil }
         let album = item["albums"].array?.first
@@ -573,82 +577,169 @@ actor Yandex {
     }
 
     func stream(_ track: Track, lossless: Bool) async throws -> Stream {
-        guard track.source == .yandex else { throw YandexError.invalidAddress }
+        guard track.source == .yandex, let id = track.key.components(separatedBy: ":").first,
+              !id.isEmpty else { throw YandexError.invalidAddress }
         let auth = try signedIn()
         let epoch = generation
-        if lossless, let key = signingKey()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
-            do {
-                if let flac = try await rawFLAC(track.key, auth: auth, key: key) {
-                    try checkSession(epoch, auth: auth)
-                    return flac
-                }
-            } catch YandexError.signIn {
-                throw YandexError.signIn
-            } catch YandexError.status(429) {
-                throw YandexError.status(429)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                try checkSession(epoch, auth: auth)
-                // If this account or recording has no raw FLAC, try the other tiers.
-            }
-        }
-        try checkSession(epoch, auth: auth)
-        let result = try await api(["tracks", track.key, "download-info"], auth: auth)
-        guard let rows = result.array else { throw YandexError.invalidResponse }
-        let options = rows.compactMap(Rendition.init).sorted { lhs, rhs in
-            if lhs.preview != rhs.preview { return !lhs.preview }
-            return lhs.kbps > rhs.kbps
-        }
-        for item in options {
+        let key = signingKey()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var attempts: [AudioMethod] = []
+        if lossless && !key.isEmpty { attempts.append(.lossless) }
+        attempts.append(.legacy)
+        if !key.isEmpty { attempts.append(.high) }
+
+        // Keep diagnostics local to this play request. Three other tracks can
+        // be preloading while this one is waiting for its storage ticket.
+        var notes = [String]()
+        var signedRejected = false
+        for method in attempts {
             try checkSession(epoch, auth: auth)
-            var url = item.direct
-            if url == nil, let infoURL = item.info {
-                var request = URLRequest(url: infoURL)
-                request.timeoutInterval = 10
-                request.httpShouldHandleCookies = false
-                // The storage host receives the signed ticket, never the OAuth header.
-                do {
-                    let (data, status) = try await perform(request, auth: auth)
-                    if status == 200 { url = Self.audioURL(data, codec: item.codec) }
-                } catch YandexError.status(429) {
-                    throw YandexError.status(429)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    // This ticket failed. A lower bitrate of the same recording may still work.
+            if method != .legacy && signedRejected { continue }
+            do {
+                let request = try audioRequest(method, id: id, auth: auth, key: key)
+                let (data, status) = try await perform(request, auth: auth)
+                try checkSession(epoch, auth: auth)
+                let body = (try? JSONSerialization.jsonObject(with: data)).map(YandexJSON.init)
+                let prefix = "\(method.label) · HTTP \(status)"
+                guard (200...299).contains(status), let body, body["error"].value == nil else {
+                    let reason = Self.audioReason(data, status: status, auth: auth, key: key)
+                    notes.append("\(prefix) · \(reason)")
+                    // A 403 can be specific to the endpoint or quality. Allow the
+                    // remaining formats with the same account and client identity.
+                    if status == 401 {
+                        if method == .legacy { break }
+                        // A rejected signature need not invalidate ordinary OAuth.
+                        signedRejected = true
+                    }
                     continue
                 }
+                let result = body["result"].value == nil ? body : body["result"]
+                if result["preview", "isPreview", "is_preview"].flag || body["preview", "isPreview", "is_preview"].flag {
+                    notes.append("\(prefix) · доступны только фрагменты (preview)")
+                    continue
+                }
+                let info = result["downloadInfo", "download_info"]
+                let payload = info.value == nil ? result : info
+                let rows = payload.array ?? [payload]
+                let options = rows.compactMap { Rendition($0, method: method, lossless: lossless) }
+                    .sorted { lhs, rhs in
+                        if lhs.flac != rhs.flac { return lhs.flac }
+                        return lhs.kbps > rhs.kbps
+                    }
+                guard !options.isEmpty else {
+                    notes.append("\(prefix) · \(Self.unavailableReason(rows))")
+                    continue
+                }
+
+                var ticketFailure: String?
+                for item in options {
+                    try checkSession(epoch, auth: auth)
+                    if let direct = item.direct { return Stream(url: direct, quality: item.label) }
+                    guard let infoURL = item.info else { continue }
+                    var ticket = URLRequest(url: infoURL, timeoutInterval: 3)
+                    ticket.httpShouldHandleCookies = false
+                    // A storage ticket must never carry the account header.
+                    do {
+                        let (document, code) = try await perform(ticket, auth: auth)
+                        try checkSession(epoch, auth: auth)
+                        if code == 200, let url = Self.audioURL(document, codec: item.codec) {
+                            return Stream(url: url, quality: item.label)
+                        }
+                        let reason = Self.audioReason(document, status: code, auth: auth, key: key, ticket: true)
+                        ticketFailure = "билет HTTP \(code) · \(reason)"
+                    } catch YandexError.status(429) {
+                        throw YandexError.noAudio("\(prefix) · билет HTTP 429 · ограничение частоты запросов")
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try checkSession(epoch, auth: auth)
+                        ticketFailure = "билет · \(Self.networkReason(error))"
+                        if (error as? URLError)?.code == .timedOut { break }
+                    }
+                }
+                notes.append("\(prefix) · \(ticketFailure ?? "нет прямой ссылки")")
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch YandexError.status(429) {
+                throw YandexError.noAudio("\(method.label) · HTTP 429 · ограничение частоты запросов")
+            } catch YandexError.noAudio(let detail) {
+                throw YandexError.noAudio(detail)
+            } catch {
+                try checkSession(epoch, auth: auth)
+                notes.append("\(method.label) · \(Self.networkReason(error))")
             }
-            try checkSession(epoch, auth: auth)
-            if let url { return Stream(url: url, quality: item.label) }
         }
         try checkSession(epoch, auth: auth)
-        throw YandexError.noAudio
+        if key.isEmpty { notes.append("get-file-info пропущен · нет ключа подписи клиента") }
+        throw YandexError.noAudio(notes.joined(separator: "\n"))
+    }
+
+    private enum AudioMethod {
+        case legacy, lossless, high
+        var label: String {
+            switch self {
+            case .legacy: return "download-info"
+            case .lossless: return "get-file-info (lossless)"
+            case .high: return "get-file-info (hq)"
+            }
+        }
+    }
+
+    private func audioRequest(_ method: AudioMethod, id: String, auth: String, key: String) throws -> URLRequest {
+        if method == .legacy {
+            return try apiRequest(["tracks", id, "download-info"], auth: auth, query: [:], timeout: 3)
+        }
+        let quality = method == .lossless ? "lossless" : "hq"
+        let codecs = method == .lossless ? ["flac-mp4"] : ["aac-mp4", "he-aac-mp4", "aac", "he-aac", "mp3"]
+        let timestamp = String(Int(Date().timeIntervalSince1970))
+        let fields = Self.fileInfoFields(id: id, timestamp: timestamp, quality: quality, codecs: codecs, key: key)
+        return try apiRequest(["get-file-info"], auth: auth, query: fields, timeout: 3)
+    }
+
+    static func fileInfoFields(id: String, timestamp: String, quality: String,
+                               codecs: [String], key: String) -> [String: String] {
+        // The wire value is comma-delimited. The canonical HMAC input is not.
+        let transport = "raw"
+        let message = timestamp + id + quality + codecs.joined() + transport
+        let signature = HMAC<SHA256>.authenticationCode(
+            for: Data(message.utf8), using: SymmetricKey(data: Data(key.utf8))
+        )
+        let sign = Data(signature).base64EncodedString().replacingOccurrences(of: "=", with: "")
+        return ["ts": timestamp, "trackId": id, "quality": quality,
+                "codecs": codecs.joined(separator: ","), "transports": transport, "sign": sign]
     }
 
     private struct Rendition {
         let codec: String
         let kbps: Int
-        let preview: Bool
         let info: URL?
         let direct: URL?
+        var flac: Bool { Self.isFLAC(codec) }
         var label: String {
+            if flac { return "FLAC" }
             let rate = kbps > 0 ? " · \(kbps) кбит/с" : ""
-            return codec.uppercased() + rate + (preview ? " · Фрагмент" : "")
+            return codec.uppercased() + rate
         }
 
-        init?(_ json: YandexJSON) {
-            guard let codec = json["codec"].string?.lowercased(), Self.route(codec) != nil,
-                  json["key"].string == nil, json["transport"].string?.lowercased() != "encraw" else { return nil }
+        init?(_ json: YandexJSON, method: AudioMethod, lossless: Bool) {
+            let mode = json["transport"].string?.lowercased()
+            guard !json["preview", "isPreview", "is_preview"].flag,
+                  mode == "raw" || (method == .legacy && mode == nil),
+                  json["key"].string == nil, !json["encrypted"].flag,
+                  let codec = json["codec"].string?.lowercased(),
+                  Self.route(codec) != nil || (Self.isFLAC(codec) && lossless && method != .high)
+            else { return nil }
             self.codec = codec
-            kbps = json["bitrateInKbps", "bitrate_in_kbps", "bitrate"].string.flatMap(Int.init) ?? 0
-            preview = json["preview"].flag
-            info = json["downloadInfoUrl", "download_info_url"].string.flatMap(YandexCDN.url)
+            let rate = json["bitrateInKbps", "bitrate_in_kbps", "bitrate"].string.flatMap(Int.init) ?? 0
+            kbps = rate > 10_000 ? rate / 1_000 : rate
+            let ticket = json["downloadInfoUrl", "download_info_url"].string.flatMap(YandexCDN.url)
             let links = [json["url"], json["directLink", "direct_link"]] + (json["urls"].array ?? [])
-            direct = links.lazy.compactMap { $0.string.flatMap(YandexCDN.url) }.first
+            let url = links.lazy.compactMap { $0.string.flatMap(YandexCDN.url) }.first
+            direct = url ?? (json["direct"].flag ? ticket : nil)
+            info = Self.route(codec) == nil ? nil : ticket
             guard info != nil || direct != nil else { return nil }
         }
+
+        private static func isFLAC(_ value: String) -> Bool { value == "flac" || value == "flac-mp4" }
 
         static func route(_ codec: String) -> String? {
             switch codec.lowercased() {
@@ -659,32 +750,57 @@ actor Yandex {
         }
     }
 
-    private func rawFLAC(_ id: String, auth: String, key: String) async throws -> Stream? {
-        let timestamp = String(Int(Date().timeIntervalSince1970))
-        guard let trackID = id.split(separator: ":").first.map(String.init) else { return nil }
-        let quality = "lossless", codec = "flac-mp4", transport = "raw"
-        let message = timestamp + trackID + quality + codec + transport
-        let signature = HMAC<SHA256>.authenticationCode(
-            for: Data(message.utf8), using: SymmetricKey(data: Data(key.utf8))
-        )
-        let sign = Data(signature).base64EncodedString().replacingOccurrences(of: "=", with: "")
-        let result = try await api(["get-file-info"], auth: auth, query: [
-            "ts": timestamp, "trackId": trackID, "quality": quality,
-            "codecs": codec, "transports": transport, "sign": sign
-        ])
-        let info = result["downloadInfo", "download_info"]
-        guard info["transport"].string == "raw", info["key"].string == nil, !info["preview"].flag,
-              let format = info["codec"].string?.lowercased(), ["flac", "flac-mp4"].contains(format) else { return nil }
-        let addresses = [info["url"]] + (info["urls"].array ?? [])
-        guard let url = addresses.compactMap({ $0.string.flatMap(YandexCDN.url) }).first else { return nil }
-        return Stream(url: url, quality: "FLAC")
+    private static func unavailableReason(_ rows: [YandexJSON]) -> String {
+        if rows.isEmpty { return "пустой список вариантов" }
+        let full = rows.filter { !$0["preview", "isPreview", "is_preview"].flag }
+        if full.isEmpty { return "доступны только фрагменты (preview)" }
+        if full.allSatisfy({ $0["transport"].string?.lowercased() == "encraw" ||
+            $0["key"].string != nil || $0["encrypted"].flag }) {
+            return "доступны только зашифрованные варианты (encraw)"
+        }
+        if full.allSatisfy({ $0["codec"].string == nil }) { return "в ответе нет данных о кодеке" }
+        return "нет совместимого raw-варианта с доверенной HTTPS-ссылкой"
     }
 
-    /// The download-info ticket is short lived. Its checksum is part of the CDN path.
+    private static func networkReason(_ error: Error) -> String {
+        guard let code = (error as? URLError)?.code else { return "не удалось получить ответ" }
+        if code == .timedOut { return "время ожидания ответа истекло" }
+        return "сетевая ошибка \(code.rawValue)"
+    }
+
+    /// Temporary device diagnostics. Never display raw bodies, headers, signed
+    /// URLs or arbitrary error descriptions, which can include a request URL.
+    private static func audioReason(_ data: Data, status: Int, auth: String, key: String, ticket: Bool = false) -> String {
+        let root = (try? JSONSerialization.jsonObject(with: data)).map(YandexJSON.init)
+        let error = root?["error"]
+        let code = error?["name", "code", "type"].string ?? root?["code"].string
+        let text = error?["message", "description"].string ?? error?.string ?? root?["message"].string
+        func safe(_ field: String?) -> String? {
+            guard let field, field.count <= 100,
+                  !field.contains(auth), key.isEmpty || !field.contains(key),
+                  field.range(of: #"^[\p{L}\d _.,!()'–-]+$"#, options: .regularExpression) != nil,
+                  field.range(of: #"(?i)(?:oauth|bearer|token|cookie|secret|password|https?|[a-z0-9_]{24,})"#,
+                              options: .regularExpression) == nil else { return nil }
+            return field
+        }
+        let summary = [safe(code), safe(text)].compactMap { $0 }.joined(separator: " · ")
+        if !summary.isEmpty { return summary }
+        switch status {
+        case 401: return "не принята авторизация или подпись"
+        case 403: return "доступ запрещён, проверьте права аккаунта"
+        case 404: return "запись не найдена"
+        case 200...299 where data.isEmpty: return "пустой ответ"
+        case 200...299: return ticket ? "неверный XML/JSON или адрес CDN" : "неверный JSON"
+        default: return HTTPURLResponse.localizedString(forStatusCode: status)
+        }
+    }
+
+    /// Storage timestamps may be hexadecimal. Preserve their exact spelling
+    /// in the CDN path, including any leading zeroes.
     static func audioURL(_ data: Data, codec: String) -> URL? {
         guard let route = Rendition.route(codec), let ticket = YandexTicket.parse(data),
               let host = ticket["host"], let path = ticket["path"], let salt = ticket["s"],
-              let ts = ticket["ts"], !ts.isEmpty, ts.utf8.allSatisfy({ (48...57).contains($0) }),
+              let ts = ticket["ts"], (1...64).contains(ts.utf8.count), ts.allSatisfy({ $0.isASCII && $0.isHexDigit }),
               !salt.isEmpty, path.first == "/", path.count > 1, !path.hasPrefix("//"),
               !path.contains("#"), !path.contains("\\"),
               let decoded = path.removingPercentEncoding,
@@ -702,7 +818,7 @@ actor Yandex {
         guard epoch == generation, auth == nil || token == auth else { throw CancellationError() }
     }
 
-    /// The account is checked locally for both requests. Only api() attaches its OAuth header.
+    /// Storage tickets share the session checks. Only apiRequest attaches OAuth.
     private func perform(_ request: URLRequest, auth: String?) async throws -> (Data, Int) {
         let epoch = generation
         try checkSession(epoch, auth: auth)
@@ -727,12 +843,8 @@ actor Yandex {
         return response
     }
 
-    private func api(
-        _ path: [String], auth: String? = nil,
-        query: [String: String] = [:], form: [String: String] = [:],
-        jsonBody: [String: Any]? = nil,
-        allowUnchanged: Bool = false, timeout: TimeInterval = 15
-    ) async throws -> YandexJSON {
+    private func apiRequest(_ path: [String], auth: String?, query: [String: String],
+                            timeout: TimeInterval) throws -> URLRequest {
         guard path.allSatisfy({ part in
             !part.isEmpty && part != "." && part != ".." && !part.contains("/") && !part.contains("\\")
         }) else { throw YandexError.invalidAddress }
@@ -748,6 +860,16 @@ actor Yandex {
         request.setValue("ru", forHTTPHeaderField: "Accept-Language")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let auth { request.setValue("OAuth \(auth)", forHTTPHeaderField: "Authorization") }
+        return request
+    }
+
+    private func api(
+        _ path: [String], auth: String? = nil,
+        query: [String: String] = [:], form: [String: String] = [:],
+        jsonBody: [String: Any]? = nil,
+        allowUnchanged: Bool = false, timeout: TimeInterval = 15
+    ) async throws -> YandexJSON {
+        var request = try apiRequest(path, auth: auth, query: query, timeout: timeout)
         if let jsonBody {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -883,7 +1005,7 @@ private final class YandexRedirects: NSObject, URLSessionTaskDelegate {
 }
 
 private enum YandexError: LocalizedError {
-    case invalidAddress, invalidResponse, signIn, denied, noAudio, status(Int)
+    case invalidAddress, invalidResponse, signIn, denied, noAudio(String), status(Int)
 
     var errorDescription: String? {
         switch self {
@@ -891,7 +1013,7 @@ private enum YandexError: LocalizedError {
         case .invalidResponse: return "Яндекс Музыка вернула неполные данные."
         case .signIn: return "Для этого действия войдите в Яндекс Музыку."
         case .denied: return "Яндекс Музыка ограничила доступ. Проверьте подписку и доступность в регионе."
-        case .noAudio: return "Яндекс Музыка не предоставила доступный аудиопоток."
+        case .noAudio(let diagnostic): return "Яндекс Музыка не предоставила доступный аудиопоток.\n\(diagnostic)"
         case .status(429): return "Яндекс Музыка временно ограничила частоту запросов. Повторите позже."
         case .status(let code): return "Яндекс Музыка вернула ошибку HTTP \(code)."
         }

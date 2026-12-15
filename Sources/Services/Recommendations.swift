@@ -47,7 +47,7 @@ extension Catalog {
                        let related = try? await soundcloud.related(example), !related.isEmpty {
                         return (0, related)
                     }
-                    let songs = (try? await soundcloud.search(example.artist + " " + example.title)) ?? []
+                    let songs = (try? await soundcloud.search(RecordingMatch.Identity(example).query)) ?? []
                     if let match = RecordingMatch.ranked(example, among: songs).first,
                        let related = try? await soundcloud.related(match), !related.isEmpty {
                         return (0, related + songs)

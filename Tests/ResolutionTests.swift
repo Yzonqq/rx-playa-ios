@@ -11,6 +11,70 @@ private actor LookupLog {
 final class ResolutionTests: XCTestCase {
     private let original = Track(source: .spotify, key: "spotify", title: "Night", artist: "Group", duration: 182)
 
+    func testFallbackNormalizesDuplicateCreditsAndFindsFourteenSecondDifference() async throws {
+        let input = Track(source: .spotify, key: "original", title: "Ночь feat. Гость",
+                          artist: "Эндшпиль, Эндшпиль & Гость", duration: 180)
+        let log = LookupLog()
+        var plan = PlaybackPlan(input, lossless: false, available: [.yandex, .soundcloud, .vk]) { source, query in
+            await log.add(source)
+            XCTAssertEqual(query, "Эндшпиль Ночь")
+            if source == .yandex { return [] }
+            return [
+                Track(source: source, key: "remix", title: "Ночь (Remix)", artist: "Эндшпиль", duration: 180),
+                Track(source: source, key: "match", title: "Эндшпиль — Ночь (feat. Гость)",
+                      artist: "Лейбл", duration: 194)
+            ]
+        } resolve: { track, _ in
+            XCTAssertEqual(track.key, "match")
+            return Stream(url: URL(string: "https://media.sndcdn.com/song.mp3")!, quality: "MP3")
+        }
+        guard case .audio(let stream) = try await plan.next(video: false) else { return XCTFail() }
+        XCTAssertEqual(stream.matched?.source, .soundcloud)
+        XCTAssertEqual(stream.matched?.duration, 194)
+        let order = await log.recorded()
+        XCTAssertEqual(order, [.yandex, .soundcloud])
+    }
+
+    func testExhaustedFallbackKeepsYandexDiagnosticAndFifteenSecondLimit() async throws {
+        let input = Track(source: .vk, key: "original", title: "Ночь (feat. Друг)",
+                          artist: "Эндшпиль, Эндшпиль", duration: 180)
+        let diagnostic = "Яндекс Музыка не предоставила доступ к записи."
+        var plan = PlaybackPlan(input, lossless: true, available: [.yandex, .soundcloud]) { source, query in
+            XCTAssertEqual(query, "Эндшпиль Ночь")
+            return [Track(source: source, key: "candidate", title: "Ночь", artist: "Эндшпиль",
+                          duration: source == .yandex ? 194 : 195.01)]
+        } resolve: { track, _ in
+            if track.source == .vk { throw RXError.message("ВК отклонил запрос.") }
+            XCTAssertEqual(track.source, .yandex)
+            throw RXError.message(diagnostic)
+        }
+        do {
+            _ = try await plan.next(video: true)
+            XCTFail()
+        } catch RXError.message(let message) {
+            XCTAssertTrue(message.contains("ВК отклонил запрос."))
+            XCTAssertTrue(message.contains(diagnostic))
+            XCTAssertTrue(message.contains("±15 с"))
+        }
+    }
+
+    func testBlockedVideoCanFallThroughToSecondValidVideo() async throws {
+        var plan = PlaybackPlan(original, lossless: false, available: [.youtube]) { source, query in
+            XCTAssertEqual(query, "Group Night")
+            return ["bad", "abcde123456", "fghij654321"].enumerated().map { index, key in
+                Track(source: source, key: key, title: "Group — Night [Official Audio]",
+                      artist: "Label", duration: 182 + Double(index))
+            }
+        } resolve: { _, _ in
+            XCTFail("Video matches must go to the embedded player")
+            throw URLError(.badURL)
+        }
+        guard case .video(let first) = try await plan.next(video: true),
+              case .video(let second) = try await plan.next(video: true) else { return XCTFail() }
+        XCTAssertEqual(first.key, "abcde123456")
+        XCTAssertEqual(second.key, "fghij654321")
+    }
+
     func testSkipPreviewAndContinueAfterRealPlayerRejections() async throws {
         let log = LookupLog()
         let input = original

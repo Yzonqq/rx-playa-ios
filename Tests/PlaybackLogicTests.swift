@@ -9,9 +9,9 @@ final class PlaybackLogicTests: XCTestCase {
     }
 
     func testMatchDurationBothBoundariesAndWrongVersions() {
-        let options = [candidate(180), candidate(186), candidate(179.99), candidate(186.001),
+        let options = [candidate(168), candidate(198), candidate(167.999), candidate(198.001),
                        candidate(183, "Звёзды (Live)"), candidate(183, "Звёзды", "Юг"), candidate(0)]
-        XCTAssertEqual(RecordingMatch.ranked(source, among: options).map(\.duration), [180, 186])
+        XCTAssertEqual(RecordingMatch.ranked(source, among: options).map(\.duration), [168, 198])
     }
 
     func testMatchPrefersKnownISRCAndRejectsConflictingOne() {
@@ -28,6 +28,67 @@ final class PlaybackLogicTests: XCTestCase {
         let no = Track(source: .youtube, key: "def", title: "Север — Звёзды (Remix)",
                        artist: "Label", duration: 184)
         XCTAssertEqual(RecordingMatch.ranked(source, among: [no, yes]), [yes])
+    }
+
+    func testArtistCreditsAreDeduplicatedBeforeBuildingTheQuery() {
+        let repeated = candidate(184, "Ночь feat. Гость", "  Эндшпиль, ЭНДШПИЛЬ ,Эндшпиль & Гость, Гость ")
+        let simple = candidate(184, "Ночь", "Эндшпиль feat.Гость")
+        let identity = RecordingMatch.Identity(repeated)
+        XCTAssertEqual(identity.query, "Эндшпиль Ночь")
+        XCTAssertEqual(identity.credit, RecordingMatch.Identity(simple).credit)
+        XCTAssertEqual(RecordingMatch.Identity(candidate(180, "Rio", "Duran Duran")).query, "Duran Duran Rio")
+        let wrongMain = candidate(183, "Ночь", "Гость & Эндшпиль")
+        XCTAssertEqual(RecordingMatch.ranked(repeated, among: [wrongMain, simple]), [simple])
+    }
+
+    func testVariousCreditsMatchWithoutDiscardingTheVersion() {
+        let versions = [
+            candidate(180, "Звёзды ft.Гость", "Север,Север"),
+            candidate(181, "Звезды (feat. Свет)", "Север & Гость"),
+            candidate(182, "Звезды [featuring Свет и Гость]", "Север ft. Свет"),
+            candidate(183, "Звёзды FEAT Гость & Друг", "Север&Друг"),
+            candidate(184, "Звезды", "Север, Север, & feat. Гость")
+        ]
+        XCTAssertEqual(RecordingMatch.ranked(source, among: versions).count, versions.count)
+        let different = [
+            candidate(183, "Звёзды feat. Друг (Remix)"),
+            candidate(183, "Звёзды feat. Гость - DJ Remix"),
+            candidate(183, "Звёзды ft. Друг Live"),
+            candidate(183, "Звёзды (feat. Друг) [Инструментал]"),
+            candidate(183, "Звёзды (feat. Друг Remix)")
+        ]
+        XCTAssertTrue(RecordingMatch.ranked(source, among: different).isEmpty)
+    }
+
+    func testVideoUploaderAndTopicChannelFallback() {
+        let youtube = Track(source: .youtube, key: "clip",
+                            title: "Север feat. Свет — Звёзды (Official Music Video) [4K]",
+                            artist: "Лейбл", duration: 198)
+        let soundcloud = Track(source: .soundcloud, key: "audio", title: "Север &amp; Гость - Звезды ft. Свет",
+                               artist: "Studio", duration: 168)
+        let topic = Track(source: .youtube, key: "topic", title: "Звёзды [Official Audio]",
+                          artist: "Север - Topic", duration: 183)
+        let remix = Track(source: .youtube, key: "mix", title: "Север — Звёзды (DJ Remix) | Official Video",
+                          artist: "Лейбл", duration: 183)
+        XCTAssertEqual(RecordingMatch.Identity(youtube).query, "Север Звёзды")
+        XCTAssertEqual(RecordingMatch.Identity(soundcloud).query, "Север Звезды")
+        XCTAssertEqual(RecordingMatch.Identity(topic).query, "Север Звёзды")
+        XCTAssertEqual(RecordingMatch.ranked(source, among: [youtube, soundcloud, topic, remix]),
+                       [topic, youtube, soundcloud])
+        let target = candidate(183, "Звёзды (DJ Remix)")
+        let otherMix = candidate(183, "Звёзды (Night Remix)")
+        XCTAssertEqual(RecordingMatch.ranked(target, among: [source, otherMix, remix]), [remix])
+    }
+
+    func testMetadataWithoutDurationStillRejectsWrongArtistsAndConflictingISRC() {
+        let original = RecordingMatch.Identity(source)
+        var same = candidate(0, "Звёзды", "Север feat. Гость")
+        same.isrc = "rx-test-1"
+        XCTAssertTrue(original.matchesMetadata(RecordingMatch.Identity(same)))
+        XCTAssertTrue(RecordingMatch.ranked(source, among: [same]).isEmpty)
+        same.isrc = "RXTEST2"
+        XCTAssertFalse(original.matchesMetadata(RecordingMatch.Identity(same)))
+        XCTAssertFalse(original.matchesMetadata(RecordingMatch.Identity(candidate(0, "Звёзды", "Юг"))))
     }
 
     func testInstrumentalDoesNotAssumeMissingLyricsMeanNoVocals() {

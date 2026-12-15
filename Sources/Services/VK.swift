@@ -275,13 +275,24 @@ actor VK {
         guard track.source == .vk else { throw Failure.invalid }
         let row: Row?
         if track.key.hasPrefix("export-") {
-            let candidates = try await searchRows("\(track.artist) \(track.title)")
-            row = candidates.items.first { raw in
-                guard let match = Self.track(raw) else { return false }
-                return match.artist.caseInsensitiveCompare(track.artist) == .orderedSame &&
-                    match.title.caseInsensitiveCompare(track.title) == .orderedSame &&
-                    (track.duration == 0 || abs(match.duration - track.duration) < 4)
+            let identity = RecordingMatch.Identity(track)
+            let candidates = try await searchRows(identity.query)
+            var mediaByID = [String: Stream]()
+            let tracks = candidates.items.compactMap { row -> Track? in
+                guard let track = Self.track(row), mediaByID[track.id] == nil,
+                      let media = try? Self.playable(row) else { return nil }
+                mediaByID[track.id] = media
+                return track
             }
+            let matches: [Track]
+            if track.duration > 0 {
+                matches = RecordingMatch.ranked(track, among: tracks)
+            } else {
+                // Plain-text VK exports do not include duration.
+                matches = tracks.filter { identity.matchesMetadata(RecordingMatch.Identity($0)) }
+            }
+            if let match = matches.first, let media = mediaByID[match.id] { return media }
+            row = nil
         } else {
             let pieces = track.key.components(separatedBy: "_")
             guard pieces.count == 2, Int64(pieces[0]) != nil, UInt64(pieces[1]) != nil else {

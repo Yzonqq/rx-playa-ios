@@ -53,6 +53,7 @@ struct PlaybackPlan: Sendable {
     private var preparedVK: Stream?
     private var local: Stream?
     private var failure: String?
+    private var yandexFailure: String?
     private var used = Set<String>()
 
     init(_ item: Track, lossless: Bool, available: Set<Source>, local: Stream? = nil,
@@ -96,6 +97,10 @@ struct PlaybackPlan: Sendable {
         return .audio(stream)
     }
 
+    private static func isVideoID(_ key: String) -> Bool {
+        key.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil
+    }
+
     private mutating func rememberLossless(_ stream: Stream, item: Track) {
         if item.source == .yandex && stream.quality.uppercased().contains("FLAC") {
             retryCompressed = item
@@ -122,8 +127,12 @@ struct PlaybackPlan: Sendable {
                 } else {
                     do {
                         let hits = try await CatalogDeadline.run(6) { try await lookup(provider, query) }
-                        let ranked = RecordingMatch.ranked(original, among: hits.filter { $0.source == provider })
-                        candidates = Array(ranked.prefix(provider == .youtube ? 1 : 2))
+                        let eligible = hits.filter {
+                            $0.source == provider && (provider != .youtube || Self.isVideoID($0.key))
+                        }
+                        // A blocked video or a stale audio URL should not discard
+                        // the second matching recording from this same page.
+                        candidates = Array(RecordingMatch.ranked(original, among: eligible).prefix(2))
                     } catch { try Task.checkCancellation() }
                 }
                 continue
@@ -133,14 +142,15 @@ struct PlaybackPlan: Sendable {
             retryCompressed = nil
             if !compressed && !used.insert(item.id).inserted { continue }
             if item.source == .youtube {
-                if video, item.key.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil {
+                if video, Self.isVideoID(item.key) {
                     return .video(item)
                 }
                 continue
             }
             let hiFi = lossless && !compressed
             do {
-                let stream = try await CatalogDeadline.run(8) { try await fetch(item, hiFi) }
+                let budget: Double = item.source == .yandex ? 13 : 8
+                let stream = try await CatalogDeadline.run(budget) { try await fetch(item, hiFi) }
                 guard !stream.preview, SocialHTTP.safeURL(stream.url) else { continue }
                 rememberLossless(stream, item: item)
                 if item.id == original.id { return .audio(stream) }
@@ -149,6 +159,7 @@ struct PlaybackPlan: Sendable {
             } catch {
                 try Task.checkCancellation()
                 if item.id == original.id { failure = error.localizedDescription }
+                else if item.source == .yandex && yandexFailure == nil { yandexFailure = error.localizedDescription }
             }
         }
         if let stream = preparedVK {
@@ -159,9 +170,9 @@ struct PlaybackPlan: Sendable {
             throw RXError.message("Файл недоступен. Добавьте его заново из «Файлов».")
         }
         let message = original.duration > 0
-            ? "Нет доступной полной записи с тем же исполнителем, названием и длительностью ±3 с."
+            ? "Нет доступного совпадения по основному исполнителю, названию и длительности (±\(Int(RecordingMatch.toleranceSeconds)) с)."
             : "Для подбора другой записи нужна длительность трека."
-        throw RXError.message([failure, message].compactMap { $0 }.joined(separator: " "))
+        throw RXError.message([failure, yandexFailure, message].compactMap { $0 }.joined(separator: "\n"))
     }
 }
 
